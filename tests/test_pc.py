@@ -1088,6 +1088,9 @@ def test_a_file_of_a_newer_game_takes_any_installed_packs_visual_cpp(tmp_path, b
 
 
 @needs_tools
+@pytest.mark.skipif(toolchains.installed(scratch_pe.compiler_pack("7.1")) is None,
+                    reason="needs Visual C++ 7.1 (msvc71, proprietary)")  # (without it, no file builds with 7.1: a
+# switch to it broke the matches as the test wants, then the file it splits off couldn't take it)
 def test_agents_divide_a_file_and_give_it_its_own_compiler(pc):
     """split_file on PC divides a source file (the rebuild still identical, every match holding), and each file can
     have its own Visual C++: chosen in Settings only when its matches hold (a file whose matched function Visual C++
@@ -3392,6 +3395,23 @@ def _file_compiler_project(tmp_path, monkeypatch, scores: dict[tuple[str, str], 
 
 def _only_with(name: str, compiler: str = "MSVC/7.1", own: float = 50.0) -> dict:
     return {(name[-8:], compiler): ({f"_func_{name[-8:]}": own}, {f"_func_{name[-8:]}": 100.0})}
+
+
+def test_the_survey_divides_a_file_built_from_two_compilers(tmp_path, monkeypatch):
+    """A function only 7.1 matches, in a file whose other match needs its 6.0: the file was built from two, and the
+    survey has try_compiler divide it between them (ForkEngine._divide_apart) instead of only noting it."""
+    from decompnet.app.forkengine import ForkEngine
+
+    scores = {("00401020", "MSVC/7.1"): ({"_func_00401020": 50.0, "_func_00401028": 100.0},
+                                         {"_func_00401020": 100.0, "_func_00401028": 60.0})}
+    net, root, switched = _file_compiler_project(tmp_path, monkeypatch, scores)
+    tries = []
+    monkeypatch.setattr(ForkEngine, "try_compiler", lambda self, agent, slug, function, compiler, *a, **k: tries.append(
+        (agent.name, slug, function, compiler)) or "MSVC/7.1: ✅ MATCH")
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_source='int f(void);' WHERE project_id=?", (net.project_row("p")["id"],))
+    assert net.filecompilers.survey("p", limit=3)["confirmed"] == 1
+    assert tries == [("decompdecomp", "p", "_func_00401020", "MSVC/7.1")]
 
 
 def test_the_survey_confirms_another_visual_cpp_and_its_neighbouring_file_applies_it(tmp_path, monkeypatch):
