@@ -566,6 +566,7 @@ COMMIT_TRIES = 5  # a commit waits out a locked index this often
 LINK_ONE_BY_ONE = 10
 TIDY_PER_RUN = 5  # finished files a link's run tidies first (forks/cleanup.py), each a few builds of its unit
 TIDY_REFINE = 8  # a file's constants kept as local variables each tried as a literal again, at most
+ASM_TRIES = 40  # compiles of a file's set-aside functions as assembly, each fixing a declaration or a word
 SIZE_ROUNDS = 3  # symbol sizes tried again without those a file's data match refused, at most
 
 
@@ -1133,14 +1134,207 @@ class ForkEngine:
                          f"the code ({', '.join(sorted(local)[:6])}{' and more' if len(local) > 6 else ''})")
         return f"its own constants, declared extern (they link only against the original's object): {'; '.join(parts)}"
 
+    # ------------------------------------------------------------------ set-aside functions written as assembly
+    # A file whose functions all match but the ones set aside (hand-written assembly, code no compiler makes, the
+    # agents' "no C makes this") can't be linked: the game built from it would lack them. A hand-cleaned GameCube game
+    # linked 38 such files once they were written as CodeWarrior's asm functions. The console writes them so
+    # (Console.asm_function), each checked against the original's object word for word and relocation for
+    # relocation; they stay set aside, out of the agents' way, and the link (the game's checksum) has the last word.
+
+    def write_set_aside(self, slug: str, most: int = TIDY_PER_RUN) -> dict[str, str]:
+        """Write the set-aside functions of the files whose every other function matches into them as assembly, each
+        version of a file once, at most `most` a run: each file tried -> what was done, or why not. A room's member
+        leaves it to the host, whose changes it follows."""
+        if self.net.links.get(slug) is not None:
+            return {}
+        proj, fp, cfg = self.get(slug)
+        if not fp.linkable():
+            return {}
+        console = consoles.get(cfg.get("platform"))
+        by_unit: dict[str, list] = defaultdict(list)
+        for r in self.net.store.all("SELECT * FROM functions WHERE project_id=?", proj["id"]):
+            by_unit[r["unit"]].append(r)
+        states = fp.link_states()
+        seen = cfg.get("asm_written") or {}
+        known: set[str] | None = None
+        out: dict[str, str] = {}
+        for unit in fp.units():
+            rows, src = by_unit.get(unit.name, []), unit.source
+            if (len(out) >= most or not src or states.get(src, ("",))[0] != "NonMatching" or not rows
+                    or any(r["status"] not in ("matched", "asm") for r in rows)
+                    or all(r["status"] != "asm" for r in rows) or len(fp.units_for(src)) != 1
+                    or unit.target is None or not unit.target.exists()):
+                continue
+            path = fp.root / src
+            try:
+                if seen.get(src) == hashlib.sha1(path.read_bytes()).hexdigest():
+                    continue
+            except OSError:
+                continue
+            if known is None:  # (the names the project declares anywhere: the rest the assembly declares itself)
+                known = self._declared_words(fp)
+            try:
+                out[src] = self._write_set_aside(proj, fp, console, unit, rows, known)
+            except (ForkError, ObjdiffError, OSError, ELFError) as e:
+                out[src] = f"not written: {e}"
+            try:
+                digest = hashlib.sha1(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            fresh = json.loads(self.net.store.one("SELECT config FROM projects WHERE id=?", proj["id"])["config"])
+            fresh.setdefault("asm_written", {})[src] = digest
+            self._save_cfg(proj, fresh)
+        return out
+
+    @staticmethod
+    def _declared_words(fp: ForkProject) -> set[str]:
+        """Every name in the project's headers and source files: one these don't hold, nothing declares."""
+        words: set[str] = set()
+        for folder in {fp.root / "include", fp.root / fp.src_dir()}:
+            for path in folder.rglob("*") if folder.is_dir() else ():
+                if path.suffix.lower() in (".h", ".hpp", ".c", ".cpp", ".cp", ".inc"):
+                    try:
+                        words |= set(re.findall(r"[A-Za-z_]\w*", path.read_text(errors="replace", encoding="utf-8")))
+                    except OSError:
+                        continue
+        return words
+
+    def _write_set_aside(self, proj, fp: ForkProject, console, unit, rows, known: set[str]) -> str:
+        """One file's set-aside functions written into it (the caller found its others all match): tried on a copy
+        of the file, compiled alone, until each is the original's word for word (an instruction the assembler
+        encodes otherwise is written as its word) and relocation for relocation; then written, built, and kept only
+        if every function of the file matches. Committed. What was done, or why not."""
+        path = fp.root / unit.source
+        with self._tree(proj).shared(), self._units_locked(proj, [unit.name]):
+            ok, _ = fp.git("diff", "--quiet", "HEAD", "--", unit.source)
+            if not ok:
+                return "not written: the file has changes not committed yet"
+            text = path.read_text(errors="replace", encoding="utf-8")
+            todo = []
+            for r in sorted((r for r in rows if r["status"] == "asm"), key=lambda r: (r["vram"] or 0, r["id"])):
+                meta = self._meta(r)
+                if self._find(text, self._names(meta, r))[1] is not None:
+                    continue  # (in the file already)
+                piece = console.asm_function(fp, unit, meta.get("symbol") or r["name"])
+                if piece is None:
+                    return f"not written: {r['name']} can't be written as assembly ({console.name or 'this console'})"
+                todo.append((r, piece))
+            if not todo:
+                return "nothing to write"
+            ours = {p.name for _, p in todo}
+            needs: dict[str, str] = {}
+            for _, piece in todo:
+                for name, decl in piece.needs().items():
+                    needs.setdefault(name, decl)
+            declared = {n: d for n, d in needs.items() if n not in known and n not in ours}
+            signatures: dict[str, tuple[str, str]] = {}
+            raw: dict[str, set[int]] = defaultdict(set)
+            dropped: set[str] = set()
+            new = ""
+            with tempfile.TemporaryDirectory(prefix="decomp-asm-") as tmp:
+                for _ in range(ASM_TRIES):
+                    new = self._with_set_aside(proj, fp, unit, text, todo, signatures, raw, declared)
+                    built, log = self._trial_build(fp, console, unit, path, new, Path(tmp))
+                    if built is None:
+                        what = todo[0][1].diagnose(log)
+                        if what is None:
+                            return f"not written: it doesn't compile so: {_tail(log, 6)}"
+                        kind, name, signature = what
+                        if kind == "undeclared" and name in needs and name not in declared and name not in dropped:
+                            declared[name] = needs[name]
+                        elif kind == "redeclared" and name in ours and signature and name not in signatures:
+                            signatures[name] = signature
+                        elif kind == "redeclared" and name in declared:
+                            del declared[name]
+                            dropped.add(name)
+                        else:
+                            return f"not written: {name} ({kind}): {_tail(log, 4)}"
+                        continue
+                    changed = False
+                    for _, piece in todo:
+                        verdict = identity.function_differences(built, unit.target, piece.name)
+                        if verdict is None:
+                            return f"not written: {piece.name} can't be compared with the original's"
+                        words, other = verdict
+                        if other:
+                            return f"not written: {other[0]}"
+                        if words and not set(words) <= raw[piece.name]:
+                            raw[piece.name] |= set(words)
+                            changed = True
+                        elif words:
+                            return f"not written: {piece.name}'s words at {', '.join(f'0x{w:X}' for w in words[:4])} differ"
+                    if not changed:
+                        break
+                else:
+                    return "not written: no try of it compiled to the original's code"
+            before = {self._meta(r).get("symbol") or r["name"] for r in rows}
+            _rewrite(path, new)
+            ok, log = self._build_unit(proj, fp, unit)
+            scores = None
+            if ok:
+                try:
+                    scores = fp.diff(unit, None).unit_scores
+                except (ObjdiffError, ForkError):
+                    scores = None
+            if scores is None or (short := sorted(n for n in before if (scores.get(n) or 0) < 100)):
+                _rewrite(path, text)
+                self._build_unit(proj, fp, unit)
+                return ("not written: it doesn't build so" if not ok else "not written: objdiff can't measure it"
+                        if scores is None else f"not written: {', '.join(short[:4])} wouldn't match")
+            names = [p.name for _, p in todo]
+            words = sum(len(v) for v in raw.values())
+            self._commit(proj, fp, unit.source,
+                         f"Write {Path(unit.source).name}'s set-aside functions as assembly\n\n"
+                         f"{', '.join(names[:12])}{' and more' if len(names) > 12 else ''}: set aside (they stay so), "
+                         "written from the original's assembly so the file can be built from its source and linked."
+                         + (f" {words} instruction{'s' * (words != 1)} the assembler encodes otherwise "
+                            f"{'are' if words != 1 else 'is'} written as {'their' if words != 1 else 'its'} word."
+                            if words else "")
+                         + "\n\nEach is the original's code word for word, relocation for relocation: decompdecomp "
+                           "built and compared it.")
+            with self.net.store.tx() as db:  # (its file is then no longer held up by it: its data is a job, datajobs)
+                for r, _ in todo:
+                    meta = self._meta(r)
+                    meta["asm_written"] = unit.source
+                    db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), r["id"]))
+            return f"{len(names)} set-aside function{'s' * (len(names) != 1)} written as assembly"
+
+    def _with_set_aside(self, proj, fp: ForkProject, unit, text: str, todo, signatures, raw, declared) -> str:
+        """The file with these set-aside functions written into it in their places, each after the declarations of
+        what it uses that nothing before it declares, and a line saying why it's assembly."""
+        placed: set[str] = set()
+        for r, piece in todo:
+            why = (self._meta(r).get("asm_code") or "hand-written assembly").splitlines()[0].replace("*/", "")
+            decls = [d for n, d in sorted(declared.items()) if n in piece.needs() and n not in placed]
+            placed |= {n for n in declared if n in piece.needs()}
+            code = (f"/* Set aside ({why[:100].rstrip()}): the original's assembly. */\n" + "".join(d + "\n" for d in decls)
+                    + piece.render(signatures.get(piece.name), frozenset(raw.get(piece.name, ()))))
+            text = self._insert_in_order(proj, fp, unit, r, text, code)
+        return text
+
+    @staticmethod
+    def _trial_build(fp: ForkProject, console, unit, path: Path, text: str, folder: Path) -> tuple[Path | None, str]:
+        """The unit's object from `text`, compiled alone on a copy of its file in `folder` (Console.trial_command):
+        (the object, or None with the compiler's output)."""
+        command = fp.compile_command(unit)
+        if command is None:
+            return None, "the file's compile command can't be read (build.ninja)"
+        trial = console.trial_command(command, folder / path.name, path.parent, folder)
+        if trial is None:
+            return None, "the file can't be compiled apart from the project"
+        _rewrite(folder / path.name, text)
+        trial[1].unlink(missing_ok=True)
+        ok, log = fp.run(trial[0], log=lambda *_: None, timeout=UNIT_SECONDS)
+        return (trial[1] if ok and trial[1].is_file() else None), log
+
     def tidy(self, slug: str, most: int = TIDY_PER_RUN) -> dict[str, list[str]]:
-        """Tidy the files whose every function matches, each version of a file once, at most `most` a run (each is
-        a few builds of its unit). A room's member leaves it to the host, whose changes it follows."""
+        """Tidy the files whose every function matches (or is set aside), each version of a file once, at most `most`
+        a run (each is a few builds of its unit). A room's member leaves it to the host, whose changes it follows."""
         if self.net.links.get(slug) is not None:
             return {}
         proj, fp, cfg = self.get(slug)
         open_units = {r["unit"] for r in self.net.store.all(
-            "SELECT DISTINCT unit FROM functions WHERE project_id=? AND status!='matched'", proj["id"])}
+            "SELECT DISTINCT unit FROM functions WHERE project_id=? AND status NOT IN ('matched', 'asm')", proj["id"])}
         sources: dict[str, bool] = {}
         for u in fp.units():
             if u.source:
@@ -2391,6 +2585,10 @@ class ForkEngine:
                     self.divide_files(slug, log=lambda *_: None)
                 except Exception:
                     logging.getLogger("decompdecomp").exception("%s: cutting files failed", slug)
+                try:  # (a file whose other functions all match gets its set-aside ones as assembly: it can link)
+                    self.write_set_aside(slug)
+                except Exception:
+                    logging.getLogger("decompdecomp").exception("%s: writing set-aside functions failed", slug)
                 try:  # (finished files tidied first: an extern of a file's own constant never links)
                     self.tidy(slug)
                 except Exception:

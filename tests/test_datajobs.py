@@ -279,3 +279,13 @@ def test_a_rooms_member_counts_takes_and_gives_back_the_hosts_jobs(jobs):
     assert link.sent == [("/collab/release", "agent-1",
                           {"function": "src/a.c", "notes": "the table's last row is short", "data_job": True})]
     assert jobs.release(agent(1), "game", "func_80001234", "x") is None  # (no such file: a function's release)
+
+
+def test_a_set_aside_function_written_into_its_file_holds_it_up_no_more(jobs):
+    """Written as assembly (ForkEngine.write_set_aside), it's the file's, as a match is: its data is a job then."""
+    with jobs.forks.net.store.tx() as db:
+        db.execute("""UPDATE functions SET meta='{"asm_written": "src/aside.c"}' WHERE unit='main/aside' AND status='asm'""")
+    assert jobs.verdicts("game")["src/aside.c"] == ("link", 0, "")
+    with jobs.forks.net.store.tx() as db:  # (a meta that isn't JSON is no word on it)
+        db.execute("UPDATE functions SET meta='?' WHERE unit='main/aside' AND status='asm'")
+    assert jobs.verdicts("game")["src/aside.c"][0] == "set_aside"

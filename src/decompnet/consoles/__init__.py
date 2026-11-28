@@ -739,6 +739,17 @@ class Console:
         reason = arch.get(self.arch).asm_reason
         return reason(code, self.big_endian, cpu=self.cpu_variant) if reason else None
 
+    def asm_function(self, fp, unit, symbol: str):
+        """PROJECT mode: a function set aside (hand-written assembly, code no compiler makes, the agents' "no C makes
+        this") as this console's compiler takes assembly in a C file, from the project's assembly of its unit, so a
+        file whose other functions all match builds from its source and can be linked (ForkEngine.write_set_aside);
+        the function stays set aside. An object with `name`, `render(signature, raw)` (the definition; `signature`
+        its return type and parameters as the file declares it, `raw` offsets whose instruction is written as its
+        word) and `needs()` (each name it uses -> its declaration): consoles/gc_wii/asmfn.py's Function. None where
+        it can't be written (not .text code, a name C can't spell) or the console can't yet (ROADMAP: PC, DS,
+        V.Flash)."""
+        return None
+
     def padding_reason(self, code: bytes, fn=None) -> str | None:
         """Why a function's code is only padding (MIPS: nothing but NOPs), so no agent should get it, or None. It
         needs no other facts, so import applies it at once; the rest of asm_reason waits for the twins pass, after
