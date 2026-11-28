@@ -178,3 +178,24 @@ def test_the_data_step_is_tried_again_by_a_new_copy_of_the_app(monkeypatch):
     assert cfg["data_tried"]["version"] == __version__
     forks._note_data_try({"id": 1}, cfg, ["src/a.c"], error="")
     assert ForkEngine._data_tried(state["config"])["failed"] == {"src/b.c"}
+
+
+def test_data_only_other_data_points_at_goes_with_that_data():
+    """A table of pointers to strings is one file's (its code uses the table), and so are the strings, which no code
+    uses: read from code alone, a GameCube game's 28 .rodata strings went to the file before their owner's."""
+    fs = [FileSplit("a.c", {".text": (0x100, 0x200)}), FileSplit("b.c", {".text": (0x200, 0x300)})]
+    syms = {
+        "a_msg": (".rodata", 0x3000, 8),   # a's code's
+        "s0": (".rodata", 0x3008, 8),      # b's table's strings: no code uses them
+        "s1": (".rodata", 0x3010, 8),
+        "b_msg": (".rodata", 0x3018, 8),   # b's code's
+        "table": (".data", 0x1000, 8),     # b's code's: points at s0 and s1
+    }
+    uses = {"a.c": {"a_msg"}, "b.c": {"table", "b_msg"}}
+    assert dtkdata.parts(fs, syms, uses)["a.c"][".rodata"] == (0x3000, 0x3018)  # (code alone: they stay with a)
+    refs = {0x1000: {0x3008}, 0x1004: {0x3010}}
+    given = dtkdata.parts(fs, syms, uses, refs=refs)
+    assert given["a.c"][".rodata"] == (0x3000, 0x3008) and given["b.c"][".rodata"] == (0x3008, 0x3020)
+    # a string both files' data points at is neither's to move
+    both = {0x1000: {0x3008}, 0x1004: {0x3010}, 0x3000: {0x3008}}
+    assert dtkdata.parts(fs, syms, uses, refs=both)["b.c"][".rodata"] == (0x3010, 0x3020)

@@ -399,10 +399,11 @@ def test_codewarriors_runtime_is_found_by_its_names_and_the_games_own_libc_is_no
     assert rows["__save_gpr"]["status"] != "open"
 
 
-def test_files_with_only_code_get_their_data(gc):
-    """A game started from scratch gave its files only .text: their data stayed in dtk's auto units, so objdiff compared
-    none of it, every file whose functions matched was linked, and each link failed (its C's constants and globals
-    defined twice). give_data gives each file its stretch of each data section, and the game still builds identically."""
+def test_files_get_their_data_when_the_project_is_made(gc):
+    """A game started from scratch gave its files only .text: their data stayed in dtk's auto units until a file's
+    first link, so objdiff compared none of it, and each link failed (its C's constants and globals defined twice).
+    Now each file has its stretch of each data section in the project's first commit, the game building identically;
+    give_data (what a link asks for) finds nothing left to give."""
     from decompnet.forks import dtkdata, dtksplits
 
     net, slug = gc
@@ -411,17 +412,12 @@ def test_files_with_only_code_get_their_data(gc):
     mod = dtksplits.modules(fp.root, json.loads(proj["config"])["version"])["main"]
     pid = proj["id"]
     matched = net.store.one("SELECT COUNT(*) n FROM functions WHERE project_id=? AND status='matched'", pid)["n"]
-
-    def with_data():
-        return {f.name for f in dtksplits.Splits.parse(mod.splits.read_text()).files
-                if set(f.sections) & set(dtkdata.DATA)}
+    first = fp.git("rev-list", "--max-parents=0", "HEAD")[1].split()[0]
+    made = dtksplits.Splits.parse(fp.git("show", f"{first}:{mod.splits.relative_to(fp.root).as_posix()}")[1])
+    assert len([f for f in made.files if ".text" in f.sections and set(f.sections) & set(dtkdata.DATA)]) > 1
 
     res = net.forks.give_data(slug, log=lambda *_: None)
     assert not res.get("error"), res
-    # (given here, or already by an earlier test's link: a file whose functions all match asks for it first)
-    # (or by regive_data, which a link runs first and which works out every file's part)
-    assert re.search(r"^Give \d+ files (their data|the data their code uses)", fp.git("log", "--format=%s")[1], re.M)
-    assert {f.split("/", 1)[1] for f in res["files"]} <= with_data() and len(with_data()) > 1
     assert fp.verify()[0]
     assert net.store.one("SELECT COUNT(*) n FROM functions WHERE project_id=? AND status='matched'", pid)["n"] >= matched
     assert not fp.git("status", "--porcelain", "--", "config")[1].strip()  # (committed)

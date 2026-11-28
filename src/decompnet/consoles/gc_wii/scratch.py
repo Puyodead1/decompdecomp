@@ -37,7 +37,7 @@ from pathlib import Path
 from decompnet.hostenv import NO_WINDOW, replace_file
 
 from ... import toolchains
-from ...forks import dtksplits, libunits, linklayout, pools, symsizes
+from ...forks import dtkdata, dtksplits, libunits, linklayout, pools, symsizes
 from ...forks.project import ForkError, ForkProject
 from ...limits import capped
 from . import GAMECUBE, WII, template_paths
@@ -854,6 +854,63 @@ def _files_of(root: Path, game_id: str, units: list[tuple[str | None, int, int, 
     return out
 
 
+def _give_data(root: Path, game_id: str, fp: ForkProject, built: bool, differ: int | None,
+               log) -> tuple[int, list[str] | None]:
+    """Give each new file its part of the game's data now (forks/dtkdata.py: the stretch of each data section its
+    code uses, and what that data points at), not when its first function links: until then objdiff compares none
+    of a file's data, and a file's C defining its own globals collided with dtk's auto units' copies. Kept only if
+    the game builds as it did (byte for byte; or no more files differ than before: `differ`). The number of files
+    given data, and the files that differ now (None: none, or nothing was given)."""
+    try:
+        cfg = json.loads((root / "build" / game_id / "config.json").read_text(encoding="utf-8"))
+        mods = dtksplits.modules(root, game_id)
+    except (OSError, ValueError):
+        return 0, None
+    objects = {u["name"]: root / u["object"] for part in [cfg, *(cfg.get("modules") or [])]
+               for u in part.get("units") or [] if u.get("name") and u.get("object")}
+    saved: dict[Path, str] = {}
+    given, size = 0, 0
+    for module, mod in mods.items():
+        try:
+            text = mod.splits.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        sp = dtksplits.Splits.parse(text)
+        uses = {}
+        for f in sp.files:
+            obj = objects.get(f.name)
+            if ".text" in f.sections and obj is not None:
+                try:  # (the original's object: what its code refers to)
+                    uses[f.name] = dtkdata.code_refs(obj)
+                except Exception:  # (not ELF, or missing: nothing read of its code)
+                    continue
+        rows = dtksplits.symbol_rows(mod.symbols)
+        refs = None
+        if module == "main":  # (a REL's addresses are its own)
+            refs = dtkdata.data_refs(linklayout.linked_objects(root / "build" / game_id, modules=False), rows)
+        parts = dtkdata.parts(sp.files, rows, uses, refs=refs)
+        if not parts:
+            continue
+        saved[mod.splits] = text
+        dtkdata.apply(sp.header, sp.files, parts)
+        mod.splits.write_text(sp.render(), encoding="utf-8")
+        given += len(parts)
+        size += sum(b - a for secs in parts.values() for a, b in secs.values())
+    if not saved:
+        return 0, None
+    log(f"giving {given} files the data their code uses ({size:,} bytes)")
+    ok, tail = _build(fp, log)
+    now = None if ok else differing_files(root, game_id, tail)
+    if ok or (not built and now is not None and len(now) <= (differ or 0)):
+        return given, now
+    for path, text in saved.items():
+        path.write_text(text, encoding="utf-8")
+    log("the files keep only their code: the game didn't build as it did with their data (linking gives it them "
+        "file by file)")
+    _build(fp, log)
+    return 0, None
+
+
 def _drop_module(root: Path, game_id: str, log_tail: str) -> list[str] | None:
     """A REL module decomp-toolkit can't analyse is left out (its code isn't decompiled; the game keeps the original
     module): Mario Party 6's m433Dll refers to an address the program doesn't have ("Failed to locate DOL section"),
@@ -1032,6 +1089,11 @@ write_asm: true
     ok, tail = _build(fp, log)
     if not ok and (differing_files(root, gid, tail) is None or not diff):
         raise ForkError(f"the project didn't rebuild the game identically after adding source files:\n{tail[-1500:]}")
+    if not ok:
+        diff = differing_files(root, gid, tail) or diff
+    given, now = _give_data(root, gid, fp, ok, len(diff) if diff else None, log)
+    if given and not ok:
+        ok, diff = not now, now or diff
     rebuild = {"identical": True, "detail": "identical"} if ok else {
         "identical": False, "detail": f"{len(diff)} files differ: {', '.join(diff[:8])}{', ...' if len(diff) > 8 else ''}"}
 

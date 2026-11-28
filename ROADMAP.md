@@ -340,6 +340,20 @@ from DWARF declares a class's methods for C++ only, so a method is defined as th
     made apart still need joining);
   - moving a definition between two files' C when its data moves, for the files that keep their part now.
 
+- **Each file has its data from the start, and data only other data uses goes with that data.** A GameCube or Wii
+  project gave its files their data when a file first linked, so until then objdiff compared none of a file's data.
+  Now `consoles/gc_wii/scratch.py` gives every new file its part when the project is made (`dtkdata.parts`), kept
+  only if the game builds as it did. A symbol no code uses but other data points at (a table's strings) is the file's
+  whose data points at it (`dtkdata.data_refs`, from the relocations in the original's data, through tables of
+  tables), at creation, in `give_data` and in `regive_data`. On a hand-split copy of a GameCube game (2,322 data symbols
+  whose hand owner has code), starting from its files with only their code: 133 went to another file from code alone,
+  99 with the pointers (`.rodata`'s 28 strings and `.sdata2`'s 3 all placed). Tested in `tests/test_dtkdata.py` and
+  `tests/test_gc.py`. Still to do:
+  - a module's (REL's) pointers: its addresses are offsets in its own sections (—);
+  - `.sbss`/`.bss` variables no code of their file reads where the linker put them (36 `.sbss` on that game; ADDON 9
+    §3, the small-data threshold);
+  - the same check for PC, DS and V.Flash projects, whose own delinkers place each file's data (not checked yet).
+
 - **A link sets what the project's config must say for the file.** Two things a file needs from a dtk project's
   config only once it's compiled, both found by hand on a GameCube game (ADDON 5), are now worked out at link
   (`forks/linklayout.py`, `ForkEngine.link`):
