@@ -16,6 +16,10 @@ the file before it, as the linker put it. The engine keeps the result only if th
 A symbol is known by its address, not its name: dtk names another file's local symbol name_<address> in the objects
 that refer to it, and MWCC's local names (@84, lbl_...) repeat from file to file. Read by name, a GameCube game's OS
 strings looked used by no code and stayed with the game file before them (ADDON 5 §1).
+
+Data no code uses may be data's: a table of pointers to strings, used by one file's code, has its strings with it
+(the compiler wrote both from that file), so a symbol only other data points at is the file's whose data that is
+(`data_refs`).
 """
 
 from __future__ import annotations
@@ -51,6 +55,85 @@ def code_refs(obj: Path) -> set[str]:
                     if name:
                         out.add(name)
     return out
+
+
+def data_refs(objects, rows: list[Row]) -> dict[int, set[int]]:
+    """{address of a pointer in the game's data: the addresses it points at}, from the relocations in the data
+    sections of the original's objects (dtk's split objects, each symbol's game address in their note)."""
+    from io import BytesIO
+
+    from elftools.elf.elffile import ELFFile
+    from elftools.elf.relocation import RelocationSection
+    from elftools.elf.sections import SymbolTableSection
+
+    from decompnet.forks.pools import _virt
+
+    address = resolver(rows)
+    out: dict[int, set[int]] = defaultdict(set)
+    for path in objects or ():
+        try:
+            elf = ELFFile(BytesIO(Path(path).read_bytes()))
+        except Exception:  # (not ELF, or broken: nothing to read)
+            continue
+        virt = _virt(elf)
+        tab = next((s for s in elf.iter_sections() if isinstance(s, SymbolTableSection)), None)
+        if virt is None or tab is None:
+            continue
+        secs = list(elf.iter_sections())
+        where: list[int | None] = []
+        base: dict[int, int] = {}  # section index -> the game address of its first byte
+        for i, s in enumerate(tab.iter_symbols()):
+            shndx = s["st_shndx"]
+            here = virt[i] if i < len(virt) and virt[i] and isinstance(shndx, int) and shndx > 0 else None
+            if here is not None and s["st_info"]["type"] != "STT_SECTION":
+                base.setdefault(shndx, here - s["st_value"])
+            if here is None and shndx == "SHN_UNDEF" and s.name:
+                here = address(s.name)
+            where.append(here)
+        for rs in secs:
+            if not isinstance(rs, RelocationSection) or rs["sh_info"] >= len(secs):
+                continue
+            if secs[rs["sh_info"]].name not in DATA or (at := base.get(rs["sh_info"])) is None:
+                continue
+            for r in rs.iter_relocations():
+                k = r["r_info_sym"]
+                if k < len(where) and where[k] is not None:
+                    out[at + r["r_offset"]].add(where[k] + r["r_addend"])
+    return dict(out)
+
+
+def _through_data(used_by: dict[int, set[str]], refs: dict[int, set[int]], rows: list[Row]) -> None:
+    """Give a data symbol no code uses the files whose data points at it (a string table's strings, a table of
+    tables), again for what those point at."""
+    ends: dict[int, int] = {}
+    for _, sec, a, size in rows:
+        if sec in DATA:
+            ends[a] = max(ends.get(a, 0), a + max(size, 1))
+    starts = sorted(ends)
+
+    def holder(x: int) -> int | None:
+        k = bisect.bisect_right(starts, x) - 1
+        return starts[k] if k >= 0 and x < ends[starts[k]] else None
+
+    points: dict[int, set[int]] = defaultdict(set)
+    for place, targets in refs.items():
+        if (h := holder(place)) is None:
+            continue
+        for t in targets:
+            if (g := holder(t)) is not None and g != h:
+                points[h].add(g)
+    coded = {a for a, u in used_by.items() if u}
+    for _ in range(16):  # (chains are short: a table of tables of strings)
+        changed = False
+        for h, gs in points.items():
+            if not used_by.get(h):
+                continue
+            for g in gs - coded:
+                before = len(used_by[g])
+                used_by[g] |= used_by[h]
+                changed |= len(used_by[g]) != before
+        if not changed:
+            break
 
 
 def _in_order(anchors: list[tuple[int, str]], rank: dict[str, int]) -> list[tuple[int, str]]:
@@ -109,12 +192,14 @@ def _fits(fences: list[tuple[int, int]], address: int, rank: int) -> bool:
 
 
 def parts(files: list[FileSplit], syms, uses: dict[str, set[str]],
-          skip: set[str] = frozenset(), sections=DATA) -> dict[str, dict[str, tuple[int, int]]]:
+          skip: set[str] = frozenset(), sections=DATA,
+          refs: dict[int, set[int]] | None = None) -> dict[str, dict[str, tuple[int, int]]]:
     """{file: {section: (start, end)}}: the data to give each file that covers code.
 
     files: splits.txt's files; syms: symbols.txt (name -> (section, address, size), or rows); uses: file -> the
     symbols its code refers to (its original object's relocations); skip: files that get nothing (linked ones: their
-    objects are built from their C, which defines its own data)."""
+    objects are built from their C, which defines its own data); refs: the pointers in the game's data (data_refs),
+    so data only other data uses goes with that data."""
     rows = _rows(syms)
     texts = sorted((f for f in files if ".text" in f.sections), key=lambda f: f.sections[".text"][0])
     rank = {f.name: i for i, f in enumerate(texts)}
@@ -124,6 +209,8 @@ def parts(files: list[FileSplit], syms, uses: dict[str, set[str]],
         for ref in uses.get(f.name, ()):
             if (a := address(ref)) is not None:
                 used_by[a].add(f.name)
+    if refs:
+        _through_data(used_by, refs, rows)
     out: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
     for section in sections:
         owned = [f.sections[section] for f in files if section in f.sections]
@@ -201,7 +288,8 @@ def apply(header: str, files: list[FileSplit], given: dict[str, dict[str, tuple[
     return n
 
 
-def again(files: list[FileSplit], syms, uses: dict[str, set[str]], fixed: set[str]) -> dict[str, dict]:
+def again(files: list[FileSplit], syms, uses: dict[str, set[str]], fixed: set[str],
+          refs: dict[int, set[int]] | None = None) -> dict[str, dict]:
     """{file: its data now}: each file's part worked out again, for the files whose part changes. A part given
     before (by an older rule, or before a file was split: the split's new file got none of the data its code uses)
     goes to the file whose code uses it. fixed: files that keep what they have (linked ones, and those a change was
@@ -209,7 +297,7 @@ def again(files: list[FileSplit], syms, uses: dict[str, set[str]], fixed: set[st
     movable = {f.name for f in files if ".text" in f.sections and f.name not in fixed}
     bare = [FileSplit(f.name, {k: v for k, v in f.sections.items() if k not in DATA} if f.name in movable
                       else dict(f.sections)) for f in files]
-    given = parts(bare, syms, uses, skip=set(fixed))
+    given = parts(bare, syms, uses, skip=set(fixed), refs=refs)
     out = {}
     for f in files:
         if f.name in movable:

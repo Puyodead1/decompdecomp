@@ -2463,11 +2463,12 @@ class ForkEngine:
             # a linked file's object is built from its C, which defines its own data: it keeps what it has
             linked = {f.name for f in sp.files if states.get(f"{src}/{f.name}", ("NonMatching",))[0] != "NonMatching"}
             rows = dtksplits.symbol_rows(mod.symbols)
+            refs = self._data_refs(fp, cfg) if module == "main" else None  # (a REL's addresses are its own)
             if again:  # (a file whose code nothing was read of keeps its part: there's no telling what it uses)
                 keep = linked | set(fixed) | {f.name for f in sp.files if f.name not in uses}
-                given = dtkdata.again(sp.files, rows, uses, fixed=keep)
+                given = dtkdata.again(sp.files, rows, uses, fixed=keep, refs=refs)
             else:
-                given = dtkdata.parts(sp.files, rows, uses, skip=linked)
+                given = dtkdata.parts(sp.files, rows, uses, skip=linked, refs=refs)
             if given:
                 plans[module] = (mod, sp, given)
         return plans
@@ -2744,6 +2745,24 @@ class ForkEngine:
             found = libunits.runs([f for f in functions if lo <= f.addr < hi], archives)
         return libunits.pieces(starts, lo, hi, found, console.library_file, self._pools(fp, cfg), FILE_FUNCTIONS,
                                taken)
+
+    def _data_refs(self, fp: ForkProject, cfg: dict) -> dict[int, set[int]] | None:
+        """The pointers in the program's data (dtkdata.data_refs), read again once the build or the symbols change;
+        None before a build made the objects."""
+        version = cfg.get("version") or (fp.versions() or [None])[0]
+        try:
+            build = fp.root / "build" / version
+            syms = dtksplits.modules(fp.root, version)["main"].symbols
+            stamp = ((build / "config.json").stat().st_mtime_ns, syms.stat().st_mtime_ns)
+        except (OSError, KeyError, ValueError, TypeError):
+            return None
+        cache = self.__dict__.setdefault("_refs_cache", {})
+        if (hit := cache.get(fp.root)) and hit[0] == stamp:
+            return hit[1]
+        objects = linklayout.linked_objects(build, modules=False)
+        found = dtkdata.data_refs(objects, dtksplits.symbol_rows(syms)) if objects else None
+        cache[fp.root] = (stamp, found)
+        return found
 
     def _game_functions(self, fp: ForkProject, cfg: dict) -> list:
         """The program's functions as dtk splits the original (libunits.game_functions), read again once the build
