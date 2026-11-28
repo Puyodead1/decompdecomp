@@ -252,6 +252,41 @@ def code_differences(a: Path, b: Path, also: tuple[Path, ...] = ()) -> list[str]
         return None
 
 
+def function_differences(built: Path, original: Path, name: str) -> tuple[list[int], list[str]] | None:
+    """How one function of a build differs from the original's: (the offsets of its instruction words that differ
+    where no relocation is, in either object; what else differs: its size, a relocation's place, kind or target).
+    ([], []): the same. None: no verdict (an object isn't ELF, or the function isn't in one). A set-aside function
+    written as assembly is judged so (the console's asm_function): a word its assembler encodes otherwise is then
+    written as the word."""
+    try:
+        a, b = _Object(built), _Object(original)
+        sa, sb = a.defined.get(name), b.defined.get(name)
+        if sa is None or sb is None or not isinstance(sa["st_shndx"], int) or not isinstance(sb["st_shndx"], int):
+            return None
+        size = sb["st_size"]
+        if sa["st_size"] != size:
+            return [], [f"{name} is 0x{sa['st_size']:X} bytes, the original's 0x{size:X}"]
+        code = []
+        for obj, sym in ((a, sa), (b, sb)):
+            sec = obj.secs[sym["st_shndx"]]
+            relocs = [(at - sym["st_value"], kind, what) for at, kind, what in
+                      obj.relocations(((b,) if obj is a else (a,))).get(sec.name, [])
+                      if sym["st_value"] <= at < sym["st_value"] + size]
+            code.append((sec.data()[sym["st_value"]:sym["st_value"] + size], relocs))
+        (xa, ra), (xb, rb) = code
+        covered = {at & ~3 for at, _, _ in ra + rb}
+        words = [at for at in range(0, size - size % 4, 4) if at not in covered and xa[at:at + 4] != xb[at:at + 4]]
+        other = []
+        if [(at, kind) for at, kind, _ in ra] != [(at, kind) for at, kind, _ in rb]:
+            other.append(f"{name}: {len(ra)} relocations, the original {len(rb)}, or at other places")
+        else:
+            other += [f"{name}+0x{at:X} points at {_said(p)}, the original's at {_said(q)}"
+                      for (at, _, p), (_, _, q) in zip(ra, rb, strict=True) if not _alike(p, q)][:4]
+        return words, other
+    except (OSError, ELFError, ValueError, IndexError, AttributeError, KeyError):
+        return None
+
+
 def _said(target: tuple) -> str:
     name, (kind, *rest) = target
     if kind in ("bytes", "bytes?"):

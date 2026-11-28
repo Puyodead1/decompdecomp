@@ -133,7 +133,10 @@ class DataJobs:
             return {}
         failed = self.forks.link_failures(fp.root, cfg)
         rows = self.forks.net.store.all(
-            "SELECT unit, COUNT(*) AS n, SUM(status='matched') AS won FROM functions WHERE project_id=? AND unit != '' "
+            # (a set-aside function decompdecomp wrote into its file as assembly is the file's, as a match is:
+            # ForkEngine.write_set_aside)
+            "SELECT unit, COUNT(*) AS n, SUM(status='matched' OR (status='asm' AND CASE WHEN json_valid(meta) THEN "
+            "json_extract(meta, '$.asm_written') END IS NOT NULL)) AS won FROM functions WHERE project_id=? AND unit != '' "
             "AND " + IN_BUILD + " GROUP BY unit HAVING SUM(status='open' AND aside_mark IS NULL AND copy_mark IS NULL) = 0",
             proj["id"])
         if not rows:

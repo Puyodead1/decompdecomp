@@ -34,6 +34,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Hand-written assembly set aside | ✓ | ✓ | ✓ | ✓ (`sc` stubs) | — | ✓ | ✓ (`_call_via` helpers, `svc`/`swi` stubs) | ✓ | Visual C++'s exception-handling stubs (64-bit: the funclets its exception data names) | Visual C++'s exception-handling stubs | BIOS call stubs, pieces of functions | the C runtime's start-up code | the CPU's mode and caches, pieces of functions | MIPS, PowerPC, ARM's BIOS stubs and pieces of functions |
 | Source splitting (`split_file`) | — | — | — | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ (`split_unit`) | by project |
 | Each file's data given to it, so it can link (files that cover only code) | — | — | — | — | — | — | — | ✓ from scratch (`give_data`, before a file links) | — | — | — | — | — | the project's own |
+| Set-aside functions written into their files as assembly, so the file can link (`write_set_aside`) | — | — | — | — | — | — | — | ✓ (CodeWarrior's asm functions from dtk's assembly, each compared word for word and relocation for relocation with the original's; on a GameCube game's assembly 4,674 of 4,710 functions compile to the original's words, the rest use names C can't spell) | — | — | — | — | — | — |
 | A finished file's data handed out as a job (`claim_function`: every function matches, its data doesn't) | — | — | — | — | — | — | — | ✓ (up to 16 KiB left to write, a zeroed global counting as one definition; a room's members too) | — | — | — | — | — | ✓ where files link |
 | Pieces of functions joined to their function | — | — | — | — | — | — | — | — | ✓ (`scratch.merge_pieces`; 64-bit: .pdata's extents, none to join) | ✓ (`scratch.merge_pieces`) | ✓ (`recover.merge_pieces`) | — | — | — |
 | Agents' verdict "no C makes this" (3 agents of 2 models: set aside, red in the map) | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -840,6 +841,18 @@ from DWARF declares a class's methods for C++ only, so a method is defined as th
   (`app/flagsurvey.py`, `ForkEngine.survey_file`) does the same for every file of a project whose files have flags of
   their own, in the background, with no agent's C needed: on that game, the file's four functions matched at -O1 as
   they were, in under a minute. V.Flash projects divide source files in functions.json (`scratch.split_unit`).
+- **A file's set-aside functions are written into it as assembly.** A file whose only unmatched functions were set
+  aside (hand-written assembly, code no compiler makes, the agents' "no C makes this") could never link: the game
+  built from it would lack them. A hand-cleaned copy of a GameCube game linked 38 such files by writing those
+  functions as CodeWarrior's asm functions. decompdecomp now writes them itself (`ForkEngine.write_set_aside`, in the
+  link chain; the console's `asm_function`, `consoles/gc_wii/asmfn.py`) from dtk's assembly. It declares what they
+  use, writes the special registers and condition bits CodeWarrior's assembler names otherwise as numbers, and writes
+  a word it encodes otherwise as `opword`. Each function is compared with the original's word for word and
+  relocation for relocation (`identity.function_differences`). The file is kept only if every one of its functions
+  is 100%. The functions stay set aside, out of the agents' way, and the file's data becomes a data job. On that
+  game's assembly, 4,674 of 4,710 functions compiled to the original's words on the first try. The other 36 use
+  MWCC's `@stringBase` constants or `$` statics, names C can't spell, and their files are left as they were. Tested
+  on the demo's runtime file (`tests/test_gc.py`, `tests/test_asmfn.py`).
 - **A file built from two compilers is divided between them.** One source file of a GameCube game held code of two
   CodeWarrior versions; a function matched with the other one only while its file's matched functions broke, and
   `try_compiler` refused it, telling the agent to split the file by hand. Now `try_compiler` divides the file around
@@ -1397,8 +1410,18 @@ Only dtk-template projects (GameCube, Wii) give a file its data (`give_data`): a
 project's delinked COFF objects and a V.Flash project's units haven't been checked for files that cover only code
 and leave their data to the build's leftovers. Check each on its demo: a file whose functions all match, its data
 compared and linked. Then the rest of the GameCube plan: the 200-function files cut at the original files'
-boundaries, a linkable form for set-aside functions, and a failed link that names where a REL differed (the DOL's
+boundaries and a failed link that names where a REL differed (the DOL's
 differences are named: `forks/dolcheck.py`).
+
+### Set-aside functions written into their files on the other consoles
+
+`write_set_aside` writes a GameCube or Wii file's set-aside functions into it as CodeWarrior's asm functions
+(`Console.asm_function`), so the file can link. The other project-mode consoles don't yet: DS (CodeWarrior's ARM
+assembler takes asm functions too, from ds-decomp's assembly), PC and Xbox (Visual C++'s `__declspec(naked)` with
+`__asm` blocks, from the delinked object's disassembly) and V.Flash. Each needs its assembler's spelling and a check
+on its demo. ROM mode doesn't need it: its games link set-aside functions from splat's assembly. GameCube and Wii
+functions that use names C can't spell (MWCC's `@stringBase` constants, `$` statics) aren't written yet either: they
+need the names their file's C gives those constants.
 
 ### GameCube, Wii and DS: the rest of the table (#232)
 

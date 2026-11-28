@@ -575,3 +575,39 @@ def test_a_files_data_that_matches_less_refuses_the_sizes():
     before = rep(a=(8, 8), b=(0, 8), c=(4, 8))
     after = rep(a=(4, 8), b=(4, 4), c=(4, 8), d=(0, 4))
     assert ForkEngine._less_data(before, after) == {"a"}
+
+
+def test_a_files_set_aside_functions_are_written_into_it_as_assembly(gc, tmp_path):
+    """A file whose only unmatched functions were set aside couldn't be linked: the game built from it would lack
+    them (a hand-cleaned GameCube game linked 38 such files with them written as CodeWarrior's asm functions). Each
+    is written from dtk's assembly, the original's code word for word and relocation for relocation, and stays set
+    aside; its file's data is then a job. The demo's first file is the runtime's register savers (with an entry per
+    register) and three functions that load constants of its own: a project of its own, so the shared one's files
+    stay as the other tests left them."""
+    from decompnet.app.datajobs import DataJobs
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(DOL, confirmed=True, log=lambda *_: None)
+    pid = net.project_row(slug)["id"]
+    proj, fp, cfg = net.forks.get(slug)
+    unit = fp.units()[1] if fp.units()[0].name.endswith("_init") else fp.units()[0]
+    rows = net.store.all("SELECT id, name, meta FROM functions WHERE project_id=? AND unit=?", pid, unit.name)
+    assert len(rows) >= 3 and "__save_gpr" in {r["name"] for r in rows}
+    with net.store.tx() as db:
+        for r in rows:
+            meta = {**json.loads(r["meta"] or "{}"), "asm_code": "hand-written assembly (a test)"}
+            db.execute("UPDATE functions SET status='asm', meta=? WHERE id=?", (json.dumps(meta), r["id"]))
+    assert DataJobs(net.forks).verdicts(slug)[unit.source][0] == "set_aside"
+
+    assert net.forks.write_set_aside(slug) == {unit.source: f"{len(rows)} set-aside functions written as assembly"}
+    text = (fp.root / unit.source).read_text()
+    assert "asm void __save_gpr(void) {\n    nofralloc\n    entry _savegpr_14\n" in text
+    assert text.count("/* Set aside (hand-written assembly (a test)): the original's assembly. */") == len(rows)
+    scores = fp.diff(unit, None).unit_scores
+    assert all(scores.get(r["name"]) == 100 for r in rows), scores
+    after = net.store.all("SELECT status, meta FROM functions WHERE project_id=? AND unit=?", pid, unit.name)
+    assert all(r["status"] == "asm" and json.loads(r["meta"])["asm_written"] == unit.source for r in after)
+    log = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=fp.root, capture_output=True, text=True).stdout
+    assert log.startswith(f"Write {Path(unit.source).name}'s set-aside functions as assembly")
+    assert DataJobs(net.forks).verdicts(slug)[unit.source][0] in ("job", "link")
+    assert net.forks.write_set_aside(slug) == {}  # (this version of the file was done)

@@ -9,6 +9,7 @@ a dtk-template project (decomp-toolkit splits the game) built with Metrowerks Co
 - libraries.toml: CodeWarrior's own libraries every game links (its runtime, MSL, MetroTRK) and Nintendo's SDK, for
   the library finder.
 - sdk.py: their functions by their code, from the signatures of the dtk decompdecomp installs.
+- asmfn.py: a set-aside function as CodeWarrior's `asm` function, from dtk's assembly, so its file can link.
 
 dtk projects someone published are forked like any public decomp: forks/ reads their layout (forks/dtksplits.py).
 Its demo game is projects/demo-gc (the Demo Quest game built with CodeWarrior GC 1.3.2).
@@ -166,6 +167,17 @@ class GameCube(Console):
         diff = scratch.differing_files(fp.root, version, tail) or []
         return {"identical": ok, "detail": "identical" if ok else f"{len(diff)} files differ: {', '.join(diff[:8])}"
                 if diff else (tail.strip().splitlines() or ["the build failed"])[-1][-DETAIL_BYTES:]}
+
+    def asm_function(self, fp, unit, symbol: str):
+        """A set-aside function as CodeWarrior's `asm` function, from dtk's assembly of its unit (asmfn.py)."""
+        from ...forks import drafts
+        from . import asmfn
+
+        path = drafts.find_asm(fp.root, unit.name, symbol, None)
+        try:
+            return asmfn.from_unit(path.read_text(errors="replace", encoding="utf-8"), symbol) if path else None
+        except OSError:
+            return None
 
     def file_compiler(self, fp, source: str) -> str | None:
         """Each source file's own CodeWarrior version: its Object(...) in configure.py names one when it needs another
