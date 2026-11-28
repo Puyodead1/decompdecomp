@@ -264,6 +264,7 @@ class FileCompilers:
             if tried.get(source) == digest:
                 continue
             n += 1
+            apart = None  # (a function only another compiler matches, and the file's matches that compiler breaks)
             for compiler in (c for c in wanted if c != own):
                 try:
                     mine, theirs = self.net.forks.file_scores(slug, source, compiler)
@@ -274,7 +275,16 @@ class FileCompilers:
                         confirmed[name] = compiler
                         found += 1
                         log(f"{name}: its C matches the game with {compiler}, not with {own}")
+                        if apart is None and any((p or 0) >= 100 and (theirs.get(m) or 0) < 100 for m, p in mine.items()):
+                            apart = (name, compiler)
             tried[source] = digest
+            if apart is not None:  # a file built from two compilers: divided between them, the function's part switched
+                agent, _ = self.net.local_agent("decompdecomp")
+                try:
+                    said = self.net.forks.try_compiler(agent, slug, apart[0], apart[1])
+                except NetworkError as e:
+                    said = str(e)
+                log(f"{apart[0]}: {said.splitlines()[0] if said else ''}")
             state.update(tried=n, confirmed=found)
         self.net._update_cfg(slug, lambda c: c.__setitem__("file_survey", {"tried": tried, "confirmed": confirmed,
                                                                            "t": time.time()}))

@@ -836,10 +836,19 @@ from DWARF declares a class's methods for C++ only, so a method is defined as th
   allocation ("tried register asm, c & 0xff, u32...") on functions the permuter had already had its turns on: one
   source file held two of the game's, the first built with -O3, the second with -O1, and `search_flags` refused -O1
   because it broke the first half's matches. Now `search_flags` divides such a file around the function
-  (`ForkEngine._divide_for_flags`, `split_file`'s checks) and tries again on its part, and the flag survey
+  (`ForkEngine._divide_apart`, `split_file`'s checks) and tries again on its part, and the flag survey
   (`app/flagsurvey.py`, `ForkEngine.survey_file`) does the same for every file of a project whose files have flags of
   their own, in the background, with no agent's C needed: on that game, the file's four functions matched at -O1 as
   they were, in under a minute. V.Flash projects divide source files in functions.json (`scratch.split_unit`).
+- **A file built from two compilers is divided between them.** One source file of a GameCube game held code of two
+  CodeWarrior versions; a function matched with the other one only while its file's matched functions broke, and
+  `try_compiler` refused it, telling the agent to split the file by hand. Now `try_compiler` divides the file around
+  the function itself (`ForkEngine._divide_apart`, as `search_flags` does for flags): after the last matched
+  function it breaks before it, and at the first after it. Each cut goes through `split_file`'s checks (the game
+  still builds byte for byte, every match holds), and a cut the literal pools forbid moves toward the function. Then
+  the compiler is tried again on the function's part, on every console whose files have their own compiler (GameCube,
+  Wii, DS, PC). The judge's compiler survey (`app/filecompilers.py`) does the same in the background when it finds
+  such a function, with no agent's help. Tested in `tests/test_divide_apart.py` and `tests/test_pc.py`.
 - **Data Ghidra took for ARM code is set aside.** No compiler starts a function with a conditional instruction (the
   flags are its caller's): on a V.Flash game 40 open "functions" did, all tables of numbers, each given up by agents
   in turn (`arch/arm.py`, `asm_reason`).

@@ -5637,14 +5637,17 @@ class ForkEngine:
         return {"text": remembered(text, score) + stall, "score": score, "matched": False}
 
     def try_compiler(self, agent: Agent, slug: str, function: str, compiler: str, flags: str = "",
-                     source: str = "") -> str:
+                     source: str = "", divided: bool = False) -> str:
         """A function's C built with another of its console's compilers, where the project lets each source file have
         its own (Console.file_compiler: a DS game mixes CodeWarrior versions, issue #23). Judged as an attempt that
         isn't kept: a version it matches with stays the file's, committed, and only when the file's other matched
         functions still match (the attempt's own rule); otherwise the file keeps its compiler and nothing is
         recorded. "all": the file's own compiler first (C that matches with it needs no switch), then the others,
         nearest versions first, until one matches or TRY_ALL_SECONDS pass (on the DS demo, C that matched with its
-        own 2.0sp1p5 moved its file to 2.0/base when the own one was skipped and the oldest went first)."""
+        own 2.0sp1p5 moved its file to 2.0/base when the own one was skipped and the oldest went first). A compiler
+        the function matches with but the file's other matched functions don't is a file built from two: the file is
+        divided between them (split_file's checks) and the compiler tried again on the function's part (`divided`):
+        a GameCube game's unit mixed two CodeWarrior versions, and agents were told to split it by hand."""
         if agent is not None and (link := self.net.links.get(slug)) is not None:
             # a member's tree follows the host's: the host tries it on its copy, keeps the compiler only where the
             # file's matches hold, and this copy follows (refused here, a GameCube room's SDK function whose prologue
@@ -5688,7 +5691,7 @@ class ForkEngine:
         if not source:
             raise NetworkError(f"{fn['name']} has no attempt yet: pass the C as source")
         linked = unit.complete and fp.linkable()
-        tried, kept, changed = [], None, False
+        tried, kept, changed, apart = [], None, False, None
         flags_set = new_flags and new_flags != own_flags
         until = time.monotonic() + TRY_ALL_SECONDS
         held = self._hold_for_try(slug, function, agent)  # a function nobody holds is held only while it's tried
@@ -5728,6 +5731,8 @@ class ForkEngine:
                             shown = f"{c} {' '.join(new_flags)}" if flags_set else c
                             return f"{shown}: {res['text']}\n{unit.source} is built with {shown} from now on."
                         if res.get("broken"):  # the file's other functions need its own compiler
+                            if res.get("alone") and apart is None and c != own and not flags_set:
+                                apart = (c, res["broken"])
                             res["text"] = (f"the file's matched {', '.join(res['broken'][:8])} no longer match with it. "
                                            f"If {fn['name']} needs it, give it a file of its own first (split_file)")
                         tried.append(f"{c}: {res['text']}" if len(wanted) == 1 else f"{c}: {res['text'].split(chr(10))[0]}")
@@ -5743,10 +5748,16 @@ class ForkEngine:
             if held is not None:
                 with self.net.store.tx() as db:
                     db.execute("DELETE FROM claims WHERE function_id=? AND agent_id=?", (held, agent.id))
+        if apart is not None and not divided:
+            said = self._divide_apart(agent, slug, fn, unit, apart[1])
+            if said.startswith("✅"):
+                return (f"{apart[0]} matches {fn['name']} but not {', '.join(apart[1][:4])}: {said}\n"
+                        + self.try_compiler(agent, slug, function, apart[0], source=source, divided=True))
+        note = "" if apart is None or divided else f"Dividing the file around it: {said}\n"
         if len(wanted) == 1:
-            return f"{tried[0]}\n{unit.source} stays with {own}."
+            return f"{tried[0]}\n{note}{unit.source} stays with {own}."
         left = wanted[len(tried):]
-        return (f"No compiler matches {fn['name']}; {unit.source} stays with {own}.\n" + "\n".join(tried)
+        return (f"No compiler matches {fn['name']}; {unit.source} stays with {own}.\n{note}" + "\n".join(tried)
                 + (f"\nNot tried yet (time ran out): {', '.join(left)}. Try them by name." if left else ""))
 
     def compare_compilers(self, slug: str, function: str, log=lambda line: None, check=lambda: None) -> dict:
@@ -5938,7 +5949,7 @@ class ForkEngine:
                 with self.net.store.tx() as db:
                     db.execute("DELETE FROM claims WHERE function_id=? AND agent_id=?", (held, agent.id))
         if apart is not None and not divided and console.splits_sources:
-            said = self._divide_for_flags(agent, slug, fn, unit, apart[1])
+            said = self._divide_apart(agent, slug, fn, unit, apart[1])
             if said.startswith("✅"):
                 return f"{shown(apart[0])} matches {fn['name']} but not {', '.join(apart[1][:4])}: {said}\n" + \
                     self.search_flags(agent, slug, function, source=source, flags=flags, divided=True,
@@ -5974,7 +5985,7 @@ class ForkEngine:
         file's when every function that matched still does (search_flags' rule, with no agent's C needed: one of a
         V.Flash game's files had four functions that matched at -O1 as they were, while agents forced registers at
         -O3); when it breaks matched ones, the file is divided around the first of those it makes match
-        (_divide_for_flags), and its part surveyed again. Returns what changed, as a sentence (None: nothing)."""
+        (_divide_apart), and its part surveyed again. Returns what changed, as a sentence (None: nothing)."""
         proj, fp, cfg = self.get(slug)
         console = consoles.get(cfg.get("platform"))
         own = console.file_flags(fp, source)
@@ -6065,16 +6076,18 @@ class ForkEngine:
         if best is None or not best[1] or divided or not console.splits_sources:
             return None
         first = rows[best[1][0]]
-        said = self._divide_for_flags(None, slug, first, fp.unit(first["unit"]), best[2])
+        said = self._divide_apart(None, slug, first, fp.unit(first["unit"]), best[2])
         if not said.startswith("✅"):
             return None
         part = fp.unit(self._fn(slug, first["name"])["unit"]).source
         return said + (f" Then: {again}" if part and (again := self.survey_file(slug, part, divided=True)) else "")
 
-    def _divide_for_flags(self, agent: Agent | None, slug: str, fn, unit, broken: list[str]) -> str:
-        """Split `fn`'s file so that it and the functions between it and those in `broken` (matched functions other
-        flags break) are a file of their own: after the last of them before it, and at the first after it. Returns
-        what split_file said (✅ when it's done)."""
+    def _divide_apart(self, agent: Agent | None, slug: str, fn, unit, broken: list[str]) -> str:
+        """Split `fn`'s file so that it and the functions between it and those in `broken` (matched functions another
+        compiler or other flags break) are a file of their own: after the last of them before it, and at the first
+        after it (split_file: a dtk project's or a console's own divide). A cut the literal pools forbid (two
+        functions loading one constant are one file) moves toward the function, as far as it can. Returns what
+        split_file said (✅ when it's done)."""
         _, fp, _ = self.get(slug)
         try:
             order = fp.diff(unit, None).order
@@ -6086,15 +6099,19 @@ class ForkEngine:
         at = order.index(sym)
         before = [order.index(b) for b in broken if b in order and order.index(b) < at]
         after = [order.index(b) for b in broken if b in order and order.index(b) > at]
-        console = consoles.get(self.get(slug)[2].get("platform"))
         said = []
         # (the later cut first: the earlier one then leaves the function's part in the new file)
-        for cut in ([order[min(after)]] if after else []) + ([order[max(before) + 1]] if before else []):
-            try:
-                said.append(self._split_source(agent, slug, console, unit.source, cut, ""))
-            except NetworkError as e:
-                said.append(f"{unit.source} couldn't be divided at {cut}: {e}")
-                break
+        for places in ([order[k] for k in range(min(after), at, -1)] if after else [],
+                       [order[k] for k in range(max(before) + 1, at + 1)] if before else []):
+            for k, cut in enumerate(places):
+                try:
+                    said.append(self.split_file(agent, slug, unit.source, cut))
+                    break
+                except NetworkError as e:
+                    if "pooled constant" in str(e) and k + 1 < len(places):
+                        continue  # (one file's constants: the next place toward the function)
+                    said.append(f"{unit.source} couldn't be divided at {cut}: {e}")
+                    return " ".join(said)
         return " ".join(said) if said else "nothing to split around"
 
     # ------------------------------------------------------------------ autopilot
