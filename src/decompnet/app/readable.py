@@ -90,13 +90,16 @@ driver files) and read_file them.
 2. No names made of addresses: a struct C_<address> named for what the object is; fields like f28 or unk_c named for
    what the code does with them (guess_struct shows the layout and which functions use it: one struct per kind of
    object, shared through its header); globals D_... and functions func_... renamed with rename_symbol once
-   read_data and read_file show what they are. A person's code has none of them.
+   read_data and read_file show what they are. A person's code has none of them. Name only from evidence (a
+   string, a caller or callee, the SDK's header, what hardware or API it feeds): a field nothing shows the meaning of
+   stays unk_XX, as a wrong name is worse than none.
 3. Numbers that mean something: switch cases, type codes, flags and modes written as an enum (or #define) in the
    header, each named for what it means (`case SCRIPT_PLAY_SOUND:`). The compiler makes the same code for either.
-4. Names: parameters and locals named for what they hold; code that is a class's method written as one,
-   Class::method, where it still matches (in a C++ game); a function or global whose name doesn't fit what it does
-   or holds renamed with rename_symbol. Calls as the callee is declared, with its own convention: no method call on
-   a made-up object (`((Dst*)1)->draw(...)`) to put a value in a register.
+4. Names: parameters and locals named for what the code shows they hold (the callee's parameter they're passed
+   as, the SDK's prototype, the field they're stored in), never a guess (`pArg`, `dummy`); code that is a class's
+   method written as one, Class::method, where it still matches (in a C++ game); a function or global whose name
+   doesn't fit what it does or holds renamed with rename_symbol. Calls as the callee is declared, with its own
+   convention: no method call on a made-up object (`((Dst*)1)->draw(...)`) to put a value in a register.
 5. Duplicate declarations, ones nothing uses, stray stubs: gone.
 6. One naming style: the one most of the game uses.{language}
 Then tidy_done("{unit}", summary): what you changed, in a sentence or two.{data}"""
@@ -770,8 +773,9 @@ class Readability:
                   "compiler makes the same code for a field as for its offset; extend a struct that's declared "
                   "already rather than making a second one;\n")
         names += ("- no names made of addresses: a struct C_<address> named for what the object is, fields like f28 or "
-                  "unk_c named for what the code does with them, globals D_... and functions func_... it uses renamed "
-                  "with rename_symbol; numbers that mean something (switch cases, type codes, flags) as an enum;\n")
+                  "unk_c named for what the code shows they hold (left unk_ where nothing does: a wrong name is "
+                  "worse), globals D_... and functions func_... it uses renamed with rename_symbol; numbers that mean "
+                  "something (switch cases, type codes, flags) as an enum;\n")
         names += ("- read_data a global before you name it: what it holds (a string, a table, a constant) says what it "
                   "is;\n- name things in the style the names around them already use.\n")
         # The game's own types for it and what it calls: polished C kept `int tex` and `*(unsigned int *)(tex + 0x2c)`
@@ -793,7 +797,9 @@ class Readability:
                 f"It matches today with this C:\n```c\n{self._matching_c(proj, fn).strip()}\n```\n"
                 + ("\n".join(known) + "\n" if known else "") + "\n"
                 "Make it readable without changing what the compiler makes of it:\n" + names +
-                "- give parameters and locals meaningful names; write one comment saying what the function does;\n"
+                "- give parameters and locals the names the code shows (a callee's parameter they're passed as, the "
+                "SDK's prototype, the field they're stored in), never a guess; write one comment saying what the "
+                "function does;\n"
                 "- keep the statements' shape: the order, the casts and the temporaries that make it match.\n"
                 + ("- it's a big function: rename and comment in place, statement for statement; don't restructure it "
                    "(one slip anywhere in it and the rewrite is refused).\n" if fn["n_insns"] > BIG_INSNS else "") +

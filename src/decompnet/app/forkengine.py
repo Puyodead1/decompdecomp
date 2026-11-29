@@ -49,6 +49,7 @@ from ..forks import (
     ltcg,
     methods,
     objdiff,
+    paramnames,
     pools,
     standins,
     symsizes,
@@ -58,8 +59,10 @@ from ..forks.objdiff import MappingConflict, ObjdiffError
 from ..forks.project import (
     EDITABLE,
     GAME,
+    NOT_SEARCHED,
     PROGRAM,
     SCOPES,
+    SOURCE_SUFFIXES,
     STATE,
     UNIT_SECONDS,
     ForkError,
@@ -1051,9 +1054,10 @@ class ForkEngine:
     # (forks/cleanup.py: the file's own constants as literals, declarations nothing uses gone; each kept only when the
     # unit's object stays as it must, same_object)
 
-    def tidy_file(self, proj, fp: ForkProject, source: str) -> list[str]:
+    def tidy_file(self, proj, fp: ForkProject, source: str, index: paramnames.Index | None = None) -> list[str]:
         """Tidy one source file: what was done, in words ([]: nothing). Committed. A file with changes not
-        committed yet (an agent's, the user's) is left alone."""
+        committed yet (an agent's, the user's) is left alone. `index`: what names the project's parameters
+        (forks/paramnames.py), made here if not given."""
         units = [u for u in fp.units_for(source) if u.base is not None]
         if len(units) != 1:  # (same_object judges one unit's object)
             return []
@@ -1075,10 +1079,39 @@ class ForkEngine:
             if gone and self.same_object(proj, fp, unit, path, new)[0]:
                 done.append(f"{len(gone)} declaration{'s' * (len(gone) != 1)} nothing in it uses removed "
                             f"({', '.join(gone[:6])}{' and more' if len(gone) > 6 else ''})")
+                text = path.read_text(errors="replace", encoding="utf-8")
+            if said := self._named(proj, fp, unit, path, text, index):
+                done.append(said)
             if done:
                 self._commit(proj, fp, source, f"Tidy {Path(source).name}\n\n" + "\n".join(f"- {d}" for d in done)
                              + "\n\nIts object is unchanged where it must be: decompdecomp built and compared it.")
         return done
+
+    def name_index(self, fp: ForkProject, cfg: dict) -> paramnames.Index:
+        """What names the project's parameters (forks/paramnames.py): its own files' definitions and the headers of the
+        SDK the console takes, where the user gave one."""
+        sources = []
+        for d, dirs, files in os.walk(fp.root):
+            dirs[:] = [x for x in dirs if x not in NOT_SEARCHED]
+            sources += [Path(d) / f for f in files if Path(f).suffix.lower() in SOURCE_SUFFIXES]
+        try:
+            headers = [h for _, h in kits.headers(consoles.get(cfg.get("platform")).kits)]
+        except Exception:  # noqa: BLE001 (a kit folder gone or unreadable: the project's own names still serve)
+            logging.getLogger("decompdecomp").exception("reading the SDK's headers for parameter names failed")
+            headers = []
+        return paramnames.Index.of(sources, headers)
+
+    def _named(self, proj, fp: ForkProject, unit, path: Path, text: str, index: paramnames.Index | None) -> str:
+        """The file's placeholder parameters named from evidence (forks/paramnames.py), kept only when its object is
+        the same (the caller holds the unit): what was done, "" for nothing."""
+        if index is None:
+            index = self.name_index(fp, json.loads(proj["config"]))
+        new, said = paramnames.with_names(text, index, path)
+        if not said or not self.same_object(proj, fp, unit, path, new)[0]:
+            return ""
+        count = sum(len(s.split(": ", 1)[1].split(", ")) for s in said)
+        return (f"{count} parameter{'s' * (count != 1)} named from evidence (the definition, the SDK's header, a "
+                f"callee, a cast, no use): {'; '.join(said[:4])}{'; and more' if len(said) > 4 else ''}")
 
     def _without_gaps(self, proj, fp: ForkProject, unit, path: Path, text: str) -> str:
         """The file's padding arrays (gap_...) removed where its data stays as close to the original's (the caller
@@ -1341,24 +1374,35 @@ class ForkEngine:
                 sources[u.source] = sources.get(u.source, True) and u.name not in open_units
         seen = cfg.get("tidied") or {}
         out: dict[str, list[str]] = {}
+        index: paramnames.Index | None = None
+
+        def version(src: str) -> str | None:
+            """The file as tidied: its bytes, and the names evidence gives its parameters now (a definition named
+            since, in another file, names its prototypes here: the file is tidied again)."""
+            nonlocal index
+            try:
+                data = (fp.root / src).read_bytes()
+            except OSError:
+                return None
+            if index is None:
+                index = self.name_index(fp, cfg)
+            plan = paramnames.renames(data.decode("utf-8", errors="replace"), index, fp.root / src)
+            return f"{hashlib.sha1(data).hexdigest()} {hashlib.sha1(repr(sorted(plan.items())).encode()).hexdigest()}"
+
         for src in sorted(s for s, finished in sources.items() if finished):
             if len(out) >= most:
                 break
-            try:
-                digest = hashlib.sha1((fp.root / src).read_bytes()).hexdigest()
-            except OSError:
-                continue
-            if seen.get(src) == digest:
+            if (digest := version(src)) is None or seen.get(src) == digest:
                 continue
             try:
-                done = self.tidy_file(proj, fp, src)
+                done = self.tidy_file(proj, fp, src, index)
             except (ForkError, OSError, ELFError) as e:
                 logging.getLogger("decompdecomp").warning("%s: couldn't tidy %s: %s", slug, src, e)
                 done = []
             out[src] = done
-            try:
-                digest = hashlib.sha1((fp.root / src).read_bytes()).hexdigest()
-            except OSError:
+            if done:
+                index = None  # (its definitions may have new names, which its prototypes elsewhere take)
+            if (digest := version(src)) is None:
                 continue
             fresh = json.loads(self.net.store.one("SELECT config FROM projects WHERE id=?", proj["id"])["config"])
             fresh.setdefault("tidied", {})[src] = digest
