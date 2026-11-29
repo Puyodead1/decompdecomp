@@ -3184,9 +3184,16 @@ class ForkEngine:
         """After such a change: whether the game builds as it did. One that built byte for byte must still; one that
         doesn't yet (a Wii game imported from its main.dol, its DOL a few bytes off) must build the very same
         program as before the change, every file cut or divided still linking the game's own code in its place: else
-        each of its 13 big files was refused a cut, though no cut changed a byte of what it built."""
-        ok, out = fp.verify()
-        if ok or (before and fp.built_digest() == before):
+        each of its 13 big files was refused a cut, though no cut changed a byte of what it built. Only when the
+        checksum is all that failed: a build that stopped sooner (dtk refusing the splits) left the program from
+        before in place, the very same, and a Wii game's data parts that no build could split were kept."""
+        failed: list[str] = []
+        ok, out = fp.verify(failed=failed)
+        if ok:
+            return True, out
+        check = (fp.check_target() or "").replace("\\", "/")
+        only_check = bool(failed) and {t.replace("\\", "/") for t in failed} == {check}
+        if before and only_check and fp.built_digest() == before:
             return True, out
         return False, out
 
