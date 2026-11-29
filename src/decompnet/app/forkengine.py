@@ -2944,6 +2944,17 @@ class ForkEngine:
         return libunits.pieces(starts, lo, hi, found, console.library_file, self._pools(fp, cfg), FILE_FUNCTIONS,
                                taken)
 
+    def _match_libraries(self, fp: ForkProject, cfg: dict) -> None:
+        """Match the program's functions against the user's library archives (libunits.runs keeps what each is), before
+        a caller takes the tree to cut files: the first match of a Wii game's 20,000 functions against its 2,125
+        archives took half an hour, and holding the tree that long left every agent's compile waiting (timed out)."""
+        try:
+            archives = kits.libraries(consoles.get(cfg.get("platform")).kits)
+            if archives and (functions := self._game_functions(fp, cfg)):
+                libunits.runs(functions, archives)
+        except Exception:  # noqa: BLE001  (only a head start: the cut does it again, under the tree)
+            logging.getLogger("decompdecomp").exception("matching the libraries' code failed")
+
     def _data_refs(self, fp: ForkProject, cfg: dict) -> dict[int, set[int]] | None:
         """The pointers in the program's data (dtkdata.data_refs), read again once the build or the symbols change;
         None before a build made the objects."""
@@ -3076,6 +3087,7 @@ class ForkEngine:
         mods = self._modules(fp, cfg)
         src = fp.src_dir()
         conf = fp.root / "configure.py"
+        self._match_libraries(fp, cfg)  # (before the tree is held: the agents compile meanwhile)
         with self._tree(proj).exclusive(), self._build_lock(proj):
             self._put_back_config(proj, fp)  # (a try's leftover isn't committed with this change)
             fp.build_all()
@@ -3151,6 +3163,7 @@ class ForkEngine:
             mods = self._modules(fp, cfg)
         except NetworkError:
             return []
+        self._match_libraries(fp, cfg)  # (before the tree is held: the agents compile meanwhile)
         with self._tree(proj).exclusive(), self._build_lock(proj):
             self._put_back_config(proj, fp)
             divided = self._divide_big_files(proj, fp, mods, fp.src_dir(), fp.report(), log)

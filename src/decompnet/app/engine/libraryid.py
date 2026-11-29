@@ -41,6 +41,10 @@ AUTO_NAME = re.compile(r"(?:func|fn|FUN|sub)_[0-9A-Fa-f]{6,8}")
 # a function of the user's SDK libraries with fewer bytes no relocation fills is too short to say it's theirs: a
 # GameCube SDK's OSInitThreadQueue (li, stw, stw, blr) is the game's own list initialiser's code too
 KIT_SHORTEST = 24
+# archives whose reading is kept: every one of a kit's (a Wii SDK and its CodeWarrior's are 2,125). Fewer, and
+# reading them in order kept none: a Wii game's link run read all 2,125 again for each of its files, 31 minutes
+# holding the project while every agent's compile waited
+ARCHIVES_KEPT = 8192
 LIBRARY_WHY = "library code: {why}; its own source is the decomp's, not the game's to write"
 BY_NAME = "by its name ("  # (in the why of what libid's `named` found: set_library_names gives those back)
 
@@ -139,7 +143,7 @@ def kit_signatures(archives: list[Path]) -> list[libid.Signature]:
     return out
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=ARCHIVES_KEPT)
 def _archive_signatures(path: str, size: int, mtime_ns: int) -> tuple[libid.Signature, ...]:
     from elftools.common.exceptions import ELFError
 
@@ -178,7 +182,7 @@ def kit_names(archives: list[Path]) -> dict[str, tuple[str, str]]:
     return out
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=ARCHIVES_KEPT)
 def _archive_names(path: str, size: int, mtime_ns: int) -> tuple[tuple[str, str, str], ...]:
     from io import BytesIO
 
