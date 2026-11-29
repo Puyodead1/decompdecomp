@@ -278,13 +278,28 @@ from DWARF declares a class's methods for C++ only, so a method is defined as th
     pool follows first use. The pass tries literals, then local variables for the values the compiler folds (0.0,
     1.0), then every constant as a local; each local is then turned back into a literal where that keeps the code.
   - Declarations nothing in the file uses are removed.
+  - Placeholder parameters (`arg0`, `farg1`, `param_2`) are named, but only from evidence (`forks/paramnames.py`).
+    The sources are:
+    - the function's definition, for its prototypes;
+    - the headers of the SDK the user gave;
+    - the callee a parameter is passed to, unchanged;
+    - the one typed local a `void *` parameter is cast into (`droneArg`);
+    - no use at all (`unused`, `unused1`).
+
+    Sources that disagree give no name. Nothing is guessed (no `pArg`), and no name is given that already means
+    something in the function: a local, a field it reads, a macro. When a definition gets a name, its prototypes in
+    files tidied before are tidied again. On a GameCube game's project this names 20,933 of 29,163 placeholder
+    parameter uses (most in prototypes, from their definitions, and in SDK code, from the Dolphin SDK's headers).
 
   Each change is kept only when the unit's code is byte for byte the same with every relocation pointing at the same
-  bytes and its data no further from the original's, or, for pruning, when the object is the same. On 10 of a
-  GameCube game's files, all literals kept the code of none (MWCC reloads an extern after a store, and pools a float
-  literal in a double's sum as a double). 7 were tidied: 14 constants became literals and 16 became locals. Tested
-  in `tests/test_fork_cleanup.py` and `tests/test_fork_link.py`. Still to do:
-  - names for the locals (evidence-only naming);
+  bytes and its data no further from the original's, or, for pruning and naming, when the object is the same. On 10
+  of a GameCube game's files, all literals kept the code of none (MWCC reloads an extern after a store, and pools a
+  float literal in a double's sum as a double). 7 were tidied: 14 constants became literals and 16 became locals. Tested
+  in `tests/test_fork_cleanup.py`, `tests/test_param_names.py` and `tests/test_fork_link.py`. Still to do:
+  - names for the locals, and for the fields a parameter block is copied into (its destination's names) or passed
+    as (the callee's parameter), both from evidence;
+  - `fn_` names in SDK code from the kit's library symbol tables (member order), and names from SDK sample code
+    a game copied (the THP player);
   - read-only strings for the files whose original has them in `.rodata`.
 
 - **Data symbols are sized to their objects.** dtk sizes each data symbol by the distance to the next one, so the

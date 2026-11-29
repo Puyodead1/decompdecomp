@@ -248,6 +248,47 @@ def test_a_padding_array_goes_where_the_compilers_alignment_lays_the_data_out_th
     assert path.read_text() == data + ADD and fp.git("log", "-1", "--format=%s")[1] == "Tidy math.c"
 
 
+def test_a_finished_files_placeholder_parameters_are_named_from_evidence(fork, tmp_path):
+    """#ADDON 2, 3, 11: a parameter passed on takes the callee's name (its definition is in another file), one
+    never read is `unused`, a prototype takes its definition's names; the object stays the same."""
+    net, slug, agent, fp = fork
+    proj = net.forks.get(slug)[0]
+    flags = ["-G0", "-mips3", "-mgp32", "-mfp32", "-O2"]
+    code = "int clamp(int value);\nint add(int a, int b) {\n    return clamp(a);\n}\n"
+    built = compile_source(compiler_config(tmp_path, {"compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": flags}}),
+                           "", code)
+    assert built.ok, built.log
+    (fp.root / "expected" / "math.o").write_bytes(built.obj)
+    (fp.root / "src" / "clamp.c").write_text("int clamp(int value) {\n    return value;\n}\n")
+    path = fp.root / "src" / "math.c"
+    path.write_text("int clamp(int arg0);\nint add(int arg0, int arg1) {\n    return clamp(arg0);\n}\n")
+    fp.git("add", "-A")
+    fp.git("commit", "-q", "-m", "placeholders")
+    done = net.forks.tidy_file(proj, fp, "src/math.c")
+    assert any("3 parameters named" in d and "clamp: arg0 -> value; add: arg0 -> value, arg1 -> unused" in d for d in done), done
+    assert path.read_text() == "int clamp(int value);\nint add(int value, int unused) {\n    return clamp(value);\n}\n"
+    assert fp.git("log", "-1", "--format=%s")[1] == "Tidy math.c"
+
+
+def test_a_tidied_file_is_tidied_again_once_evidence_names_its_parameters(fork):
+    """A file is tidied once a version; a definition written since in another file is new evidence for it."""
+    net, slug, agent, fp = fork
+    path = fp.root / "src" / "math.c"
+    path.write_text(ADD.replace("int a,", "int arg0,").replace("a + b", "arg0 + b"))
+    fp.git("commit", "-q", "-am", "a placeholder")
+    assert net.compile_and_diff(agent, "sub", SUB, slug).startswith("✅ MATCH")
+    _wait_linking(net, slug)
+    net.forks.tidy(slug)
+    assert "int add(int arg0, int b)" in path.read_text()  # (nothing names it yet)
+    assert net.forks.tidy(slug) == {}
+    (fp.root / "src" / "notes.c").write_text("int add(int first, int second) {\n    return first + second;\n}\n")
+    fp.git("add", "-A")
+    fp.git("commit", "-q", "-m", "another copy of add, named")
+    done = net.forks.tidy(slug)
+    assert any("add: arg0 -> first" in d for d in done.get("src/math.c", [])), done
+    assert "int add(int first, int b) {\n    return first + b;" in path.read_text()
+
+
 def test_a_machine_pass_is_kept_only_when_the_object_stays_the_same(fork):
     net, slug, agent, fp = fork
     proj, unit = net.forks.get(slug)[0], fp.unit("math")
