@@ -52,7 +52,27 @@ def test_a_linked_file_gets_nothing_and_its_data_stays_out_of_the_others():
 def test_a_cut_with_no_aligned_symbol_gives_the_next_file_nothing():
     syms = {"a1": (".data", 0x1000, 2), "b1": (".data", 0x1002, 2), "z": (".data", 0x1010, 4)}
     given = dtkdata.parts(files()[:2], syms, {"a.c": {"a1"}, "b.c": {"b1"}})
-    assert given == {"a.c": {".data": (0x1000, 0x1002)}}
+    assert given == {"a.c": {".data": (0x1000, 0x1010)}}  # (to the next aligned symbol: dtk starts a split there)
+
+
+def test_a_part_never_ends_where_dtk_cant_start_the_next_split():
+    """A Wii game's whole build stopped at dtk's "Invalid alignment for split: auto_07_80386021_rodata": a file's
+    .rodata, the last part before a file that keeps its own, ended before a string at an odd address. What's between
+    it and the next aligned symbol is no code's and stays with the file before it; every part starts and ends
+    aligned."""
+    fs = files()[:3]
+    fs[2].sections[".rodata"] = (0x3040, 0x3050)  # (c's, kept)
+    syms = {"a1": (".rodata", 0x3000, 0x17), "s1": (".rodata", 0x3017, 0xA), "s2": (".rodata", 0x3021, 0xE),
+            "s3": (".rodata", 0x302F, 0x11), "b1": (".rodata", 0x3040, 8), "t": (".rodata", 0x3050, 3),
+            "u": (".rodata", 0x3053, 5)}
+    uses = {"a.c": {"a1", "s1"}, "b.c": set(), "c.c": {"b1"}}
+    given = dtkdata.parts(fs, syms, uses, skip={"c.c"})
+    assert given == {"a.c": {".rodata": (0x3000, 0x3040)}}  # (not 0x3021: up to c's)
+    # the section's last part: the rest of it, no symbol cut (no split after it to start)
+    given = dtkdata.parts(files()[:1], {"t": (".rodata", 0x3050, 3), "u": (".rodata", 0x3053, 6)}, {"a.c": {"t"}})
+    assert given == {"a.c": {".rodata": (0x3050, 0x3059)}}
+    parts = dtkdata.parts(files(), SYMS, USES)
+    assert all(lo % dtkdata.ALIGN == 0 and hi % dtkdata.ALIGN == 0 for f in parts.values() for lo, hi in f.values())
 
 
 def test_data_is_known_by_its_address_not_its_name():

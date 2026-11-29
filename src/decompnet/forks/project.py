@@ -1313,8 +1313,9 @@ class ForkProject:
                 named = True
         return h.hexdigest() if named else None
 
-    def verify(self, log=lambda *_: None) -> tuple[bool, str]:
-        """Build the game and check it against its checksums (regenerating the build when configure.py changed)."""
+    def verify(self, log=lambda *_: None, failed: list[str] | None = None) -> tuple[bool, str]:
+        """Build the game and check it against its checksums (regenerating the build when configure.py changed).
+        `failed`: the targets the build reports as failed are added to it (ForkProject.run)."""
         target = self.check_target()
         if target is None:
             return False, "this project has no checksum check to run"
@@ -1322,7 +1323,8 @@ class ForkProject:
         make = cfg.get("custom_make") or "ninja"
         if self.kind() == "dtk":
             self.retype_labels(log)
-        return self.run([_tool(make) or make, *cfg.get("custom_args", []), target], log=log, timeout=1800)
+        return self.run([_tool(make) or make, *cfg.get("custom_args", []), target], log=log, timeout=1800,
+                        failed=failed)
 
     def retype_labels(self, log=lambda *_: None) -> list[str]:
         """Before a build: a label starting a file's code made a function (dtksplits.label_starts), so CodeWarrior's

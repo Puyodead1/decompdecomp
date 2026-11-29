@@ -310,20 +310,29 @@ def test_a_game_that_doesnt_build_byte_for_byte_yet_takes_a_change_that_builds_t
 
     (tmp_path / "config" / "R8BB42").mkdir(parents=True)
     (tmp_path / "config" / "R8BB42" / "build.sha1").write_text("0123  build/R8BB42/main.dol\n", encoding="utf-8")
+    (tmp_path / "build.ninja").write_text("build build/R8BB42/ok: check build/R8BB42/main.dol\n", encoding="utf-8")
     dol = tmp_path / "build" / "R8BB42" / "main.dol"
     dol.parent.mkdir(parents=True)
     dol.write_bytes(b"built")
 
     class Project(ForkProject):
         identical = False
+        stops_at = "build/R8BB42/ok"  # (the checksum: everything before it was built)
 
-        def verify(self, log=lambda *_: None):
-            return self.identical, "FAILED: build/R8BB42/ok"
+        def verify(self, log=lambda *_: None, failed=None):
+            if not self.identical and failed is not None:
+                failed.append(self.stops_at)
+            return self.identical, f"FAILED: {self.stops_at}"
 
     fp = Project(tmp_path)
     before = ForkEngine._built_before(fp)
     assert before and before == fp.built_digest()
     assert ForkEngine._still_builds(fp, before)[0]  # (the same program)
+    # dtk refused the splits ("Invalid alignment for split"): nothing was built, the program from before still there
+    # (a Wii game's data parts were kept so, and no file of it built again)
+    fp.stops_at = "build/R8BB42/config.json"
+    assert fp.built_digest() == before and not ForkEngine._still_builds(fp, before)[0]
+    fp.stops_at = "build/R8BB42/ok"
     dol.write_bytes(b"built differently")
     assert not ForkEngine._still_builds(fp, before)[0]
     fp.identical = True  # (a game that builds byte for byte must still)

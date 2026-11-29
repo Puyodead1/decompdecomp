@@ -264,6 +264,12 @@ def parts(files: list[FileSplit], syms, uses: dict[str, set[str]],
             end = items[end_i + 1][0] if end_i + 1 < len(items) else items[end_i][1]
             # a part ends where a file that keeps its data starts (a linked file's part sits between the two items)
             end = min([lo for lo, _ in owned if start < lo < end] + [end])
+            if end % ALIGN:  # (dtk starts the next split there, refused unaligned: a Wii game's whole build stopped
+                # at "Invalid alignment for split" after a part ended before a string at 0x80386021. What's between
+                # it and an aligned symbol is no code's, and stays with the file before it; with none after it, the
+                # rest of the section's, as the last part has it.)
+                end = min([a for a, _ in items[end_i + 1:] if a > end and a % ALIGN == 0]
+                          + [lo for lo, _ in owned if lo > end], default=items[-1][1])
             if f is None or f in skip or end <= start or any(lo < end and start < hi for lo, hi in owned):
                 continue
             out[f][section] = (start, end)
