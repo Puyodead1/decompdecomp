@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import re
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,7 +80,7 @@ def member_name(unit: str) -> str:
     return re.sub(r"\.(?:o|obj|c|cp|cpp)$", "", re.split(r"[\\/]", unit)[-1], flags=re.I)
 
 
-@functools.lru_cache(maxsize=1024)
+@functools.lru_cache(maxsize=8192)  # (every archive of a kit: libraryid.ARCHIVES_KEPT says why)
 def _contents(path: str, size: int, mtime_ns: int) -> tuple[tuple[str, tuple[tuple[str, int, bytes], ...]], ...]:
     """(member, its functions in the order of its code: (name, size, opcodes: _opcodes)) of each object in an
     archive."""
@@ -189,6 +190,37 @@ def own_name(name: str) -> str:
     return name.split("@", 1)[0]
 
 
+# what each of the game's functions is in the user's archives, kept for the archives as they are: every link run asks
+# again for every file (a Wii game's 2,125 archives, its 20,000 functions), and the code hasn't changed
+_MATCHED: dict[tuple, tuple[dict, dict, dict, dict]] = {}
+_MATCHED_LOCK = threading.Lock()
+
+
+def _archives_key(archives: list[Path]) -> tuple:
+    out = []
+    for p in archives:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append((str(p), st.st_size, st.st_mtime_ns))
+    return tuple(out)
+
+
+def _match(f: Function, by_name: dict, by_size: dict, libid) -> tuple[tuple[str, str] | None, str]:
+    """(the member whose code the function is, or None; its name there, where its code says one, else its own)."""
+    code = libid.Code(f.addr, f.name, f.addr, f.raw, f.wild)
+    hits = [s for s in by_size.get(len(f.raw), []) + by_size.get(None, []) if libid.signature_matches(s, code)]
+    keys = {(by_name.get(s.library, s.library.split(".", 1)[0]), member_name(s.unit)) for s in hits if s.unit}
+    if len(keys) > 1:  # (the same code in several objects: its own name says which, where the game has it)
+        keys = {(by_name.get(s.library, s.library.split(".", 1)[0]), member_name(s.unit)) for s in hits
+                if s.unit and s.name == own_name(f.name)}
+    label = next(iter(keys)) if len(keys) == 1 else None
+    named = {s.name for s in hits if s.unit and label == (by_name.get(s.library, s.library.split(".", 1)[0]),
+                                                          member_name(s.unit))}
+    return label, next(iter(named)) if len(named) == 1 else own_name(f.name)
+
+
 def runs(functions: list[Function], archives: list[Path]) -> list[Run]:
     """The runs of `functions` (one stretch of the game's code, in address order) that are one member of the user's
     library archives each, in address order."""
@@ -197,24 +229,23 @@ def runs(functions: list[Function], archives: list[Path]) -> list[Run]:
     from .. import libid
     from ..app.engine.libraryid import kit_signatures
 
-    by_name = {p.name: library_name(p) for p in archives}
-    by_size: dict[int | None, list] = {}
-    for s in kit_signatures(archives):
-        by_size.setdefault(s.size, []).append(s)
+    key = _archives_key(archives)
+    with _MATCHED_LOCK:
+        if (entry := _MATCHED.get(key)) is None:  # (the archives as they are now: another copy, or a changed one)
+            by_size: dict[int | None, list] = {}
+            for s in kit_signatures(archives):
+                by_size.setdefault(s.size, []).append(s)
+            entry = ({p.name: library_name(p) for p in archives}, by_size, {}, contents(archives))
+            _MATCHED.clear()
+            _MATCHED[key] = entry
+    by_name, by_size, seen, table = entry
     labels: list[tuple[str, str] | None] = []
     real: list[str] = []  # (each function's name in its library, where its code says one)
     for f in functions:
-        code = libid.Code(f.addr, f.name, f.addr, f.raw, f.wild)
-        hits = [s for s in by_size.get(len(f.raw), []) + by_size.get(None, []) if libid.signature_matches(s, code)]
-        keys = {(by_name.get(s.library, s.library.split(".", 1)[0]), member_name(s.unit)) for s in hits if s.unit}
-        if len(keys) > 1:  # (the same code in several objects: its own name says which, where the game has it)
-            keys = {(by_name.get(s.library, s.library.split(".", 1)[0]), member_name(s.unit)) for s in hits
-                    if s.unit and s.name == own_name(f.name)}
-        labels.append(next(iter(keys)) if len(keys) == 1 else None)
-        named = {s.name for s in hits if s.unit and labels[-1] == (by_name.get(s.library, s.library.split(".", 1)[0]),
-                                                                    member_name(s.unit))}
-        real.append(next(iter(named)) if len(named) == 1 else own_name(f.name))
-    table = contents(archives)
+        if (hit := seen.get((f.name, f.raw, f.wild))) is None:
+            hit = seen[(f.name, f.raw, f.wild)] = _match(f, by_name, by_size, libid)
+        labels.append(hit[0])
+        real.append(hit[1])
     spans: dict[tuple[str, str], list[int]] = {}
     for i, key in enumerate(labels):
         if key is not None:

@@ -88,3 +88,31 @@ def test_each_console_names_its_libraries_files_as_its_decomps_do():
     for name, stem in [("MSL_C.PPCEABI.bare.H.a", "MSL_C"), ("Runtime.PPCEABI.H.a", "Runtime"), ("G2D.a", "G2D")]:
         assert libunits.library_name(Path(name)) == stem
     assert libunits.member_name("OSAlarm.o") == "OSAlarm"
+
+
+def test_a_link_runs_second_look_at_the_same_archives_matches_nothing_again(tmp_path, monkeypatch):
+    """A Wii game's link run asked libunits.runs again for each of its files, and each time read its 2,125 archives
+    and matched every function against them: 31 minutes holding the project while every agent's compile waited
+    (timed out). What each function is stays known while the archives are the same."""
+    from decompnet import libid
+    from decompnet.app.engine import libraryid
+
+    archives = _kit(tmp_path)
+    game = _object(tmp_path / "auto_text.o", [("fn_80001000", _words(9)), ("fn_80001020", ALARM[0][1]),
+                                               ("fn_80001040", ALARM[1][1]), ("fn_80001060", ALARM[2][1])])
+    functions = libunits.game_functions([game])
+    first = libunits.runs(functions, archives)
+    asked = []
+    real = libid.signature_matches
+    monkeypatch.setattr(libid, "signature_matches", lambda s, c: asked.append(c.name) or real(s, c))
+    assert libunits.runs(functions, archives) == first
+    assert libunits.runs(functions[1:], archives) == first  # (one file's stretch of them)
+    assert asked == []
+    # a changed archive is read again
+    _archive(archives[0], {"OSFont.o": tmp_path / "OSFont.o"})
+    assert libunits.runs(functions, archives) == first  # (the debug build still has OSAlarm.o)
+    assert asked
+    # every archive of a kit is kept read, not the last 256 of them
+    assert libraryid.ARCHIVES_KEPT >= 2125
+    assert libraryid._archive_signatures.cache_info().maxsize >= libraryid.ARCHIVES_KEPT
+    assert libunits._contents.cache_info().maxsize >= libraryid.ARCHIVES_KEPT
