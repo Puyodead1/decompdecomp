@@ -242,7 +242,9 @@ class WindowsPC(Console):
         are open again, with a note: what set them aside, and older notes, were about a part. A project without the
         user's copy of the program in it yet waits for the next start: every step reads it. Last, a project whose
         build tools aren't the template's (its manifest's "tools", scratch.tools_version) gets them, the same way:
-        one commit and feed line, kept only when the rebuild check stays as it was, and tried once per version."""
+        one commit and feed line, kept only when the rebuild check stays as it was and every matched function still
+        matches, and tried once per version; taken back because the project didn't build without them either, or
+        objdiff couldn't measure it, they're tried again at the next start."""
         from . import scratch
 
         if not net.fork_slug(slug):
@@ -446,8 +448,13 @@ class WindowsPC(Console):
                     rename_rows({new: old for old, new in renamed.items()})
                 net.forks.get(slug)[1].update_manifest(analysis=level)  # tried: a step taken back isn't tried again
         if manifest.get("tools") != scratch.tools_version():
-            net.forks.reanalyse(slug, tools, paths=("tools",), log=log)
-            net.forks.get(slug)[1].update_manifest(tools=scratch.tools_version())  # (tried: not again until they change)
+            # (a matched function that no longer matches with the new tools takes them back: forkengine.reanalyse)
+            again: list[str] = []
+            net.forks.reanalyse(slug, tools, paths=("tools",), log=log, matches=True, again=again)
+            # tried, so not again until they change: kept, or taken back for what they did. Taken back because the
+            # project doesn't build without them either, or objdiff couldn't measure it: again at the next start
+            if not again:
+                net.forks.get(slug)[1].update_manifest(tools=scratch.tools_version())
         # (a step taken back joined nothing)
         grew = {**(joined if kept.get(4) or kept.get(8) or kept.get(19) or kept.get(20) else {}), **(rejoined if kept.get(7) else {})}
         if grew:
@@ -526,10 +533,10 @@ class WindowsPC(Console):
     # shortcut: a unit's .c renamed .cpp changes no file here (shows after the next change), name src/ if it matters
     compiler_config = (".decomp.wtf.json", "config/**/*")  # file_compilers.json and functions.json
 
-    def split_source(self, fp, version: str, source: str, at: str, new: str) -> dict:
+    def split_source(self, fp, version: str, source: str, at: str, new: str, keep: set[str] = frozenset()) -> dict:
         from . import scratch
 
-        return scratch.split_unit(fp.root, version, source, at, new)
+        return scratch.split_unit(fp.root, version, source, at, new, keep)
 
     def rename_source(self, fp, version: str, source: str, new: str) -> dict:
         """A file's compiler and flags follow its new name (functions.json names units without one: configure.py

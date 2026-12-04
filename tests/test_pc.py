@@ -494,6 +494,140 @@ def test_name_instance_is_a_pc_tool():
     assert "name_instance" in tools.tool_names(True, consoles.get("pc"))
     assert "name_instance" not in tools.tool_names(True, consoles.get("gc"))
     assert "name_instance" not in tools.tool_names(False)
+def test_what_the_compiler_makes_for_a_function_keeps_its_own_name():
+    """Visual C++ names a function's exception handler, unwind funclets, exception tables and local statics after
+    the function (`__ehhandler$?func_00401000@@YAXXZ`, `?s@?1??func_00401000@@YAXXZ@4HA`). names.py gave them all
+    the function's symbol, so the object defined it several times: the rebuild took a funclet for the function, and
+    diffs showed the static as the function. Only the function itself (and a datum itself) is renamed now."""
+    names = _template_tool("names")
+    own = [b"?func_00401000@@YAXXZ", b"?func_00401020@Town@@QAEXH@Z", b"?D_00405000@@3HA", b"_func_00401040",
+           b"@func_00401060@8", b"_func_00401080@4", b"_D_00405004", b"?D_00405008@?1??func_00401000@@YAXXZ@4HA"]
+    assert [names.address_of(sym, {}) for sym in own] == [
+        b"func_00401000", b"func_00401020", b"D_00405000", b"func_00401040", b"func_00401060", b"func_00401080",
+        b"D_00405004", b"D_00405008"]  # (the last: a local static the agent named after the datum it is)
+    held = [b"__ehhandler$?func_00401000@@YAXXZ", b"__unwindfunclet$?func_00401000@@YAXXZ$0",
+            b"__ehfuncinfo$?func_00401000@@YAXXZ", b"__catch$?func_00401000@@YAXXZ$0",
+            b"__tryblocktable$?func_00401000@@YAXXZ", b"__unwindtable$?func_00401000@@YAXXZ",
+            b"?s@?1??func_00401000@@YAXXZ@4HA", b"?$S1@?1??func_00401000@@YAXXZ@4IA",
+            b"?s@?1??Load@D_00405000@@QAEXXZ@4HA", b"?Load@?$Holder@$1?D_00405000@@3HA@@QAEXXZ"]
+    for sym in held:
+        assert names.address_of(sym, {}) is None, sym
+        assert names.address_of(sym, {b"UpdateTown": b"func_00401000"}) is None, sym
+    assert names.address_of(b"D_140003000", {}, wide=True) == b"D_140003000"  # x64's C names: no underscore
+    # C that names a function as its symbol is spelled (`int __fastcall _func_00401000(int, int)`, an agent copying
+    # the row's name) is still that function, as before #345: Visual C++ adds its own underscore or @ to it
+    spelled = [b"__func_00401000", b"@_func_00401000@8", b"__func_00401000@8", b"?_func_00401000@@YAXXZ", b"__D_00405000"]
+    assert [names.address_of(sym, {}) for sym in spelled] == [b"func_00401000"] * 4 + [b"D_00405000"]
+    assert names.address_of(b"_func_140001000", {}, wide=True) == b"func_140001000"
+    assert names.address_of(b"func_140001000", {}, wide=True) == b"func_140001000"
+    assert names.address_of(b"__ehhandler$?func_140001000@@YAXXZ", {}, wide=True) is None
+    # in the object: the function gets the original's symbol, what the compiler made for it keeps its name
+    obj = _coff([b"?func_00401000@@YAXXZ", *held[:7], b"?D_00405000@@3HA"])
+    out = names.rename(obj, {b"func_00401000": b"_func_00401000"})
+    assert _coff_names(out) == [b"_func_00401000", *held[:7], b"_D_00405000"]
+    # a 64-bit function with try/catch, as Visual C++ 2017 names its parts: the catch block is a function of its own
+    # in .text$x, ?catch$0@?0??..., which a real game's object had defined as the function's symbol a second time
+    x64 = [b"__catch$?func_140001000@@YAXPEAX@Z$0", b"?catch$0@?0??func_140001000@@YAXPEAX@Z@4HA",
+           b"$unwind$?func_140001000@@YAXPEAX@Z", b"$pdata$?func_140001000@@YAXPEAX@Z",
+           b"$cppxdata$?func_140001000@@YAXPEAX@Z", b"$stateUnwindMap$?func_140001000@@YAXPEAX@Z",
+           b"$tryMap$?func_140001000@@YAXPEAX@Z", b"$handlerMap$0$?func_140001000@@YAXPEAX@Z",
+           b"$ip2state$?func_140001000@@YAXPEAX@Z", b"$unwind$?catch$0@?0??func_140001000@@YAXPEAX@Z@4HA"]
+    out = names.rename(_coff([b"?func_140001000@@YAXPEAX@Z", *x64]), {b"func_140001000": b"func_140001000"},
+                       wide=True)
+    assert _coff_names(out) == [b"func_140001000", *x64]
+
+
+# C++ of our own with what Visual C++ names after a function: a local object with a destructor (an unwind funclet),
+# try/catch (a catch block), a static set up by a call (its guard), and a datum named by its address
+EH_SOURCE = """\
+struct Guard { int *p; Guard(int *q) : p(q) { ++*p; } ~Guard() { --*p; } };
+extern void may_throw(int n);
+int D_00405000;
+int func_00401010(int n) { Guard g(&D_00405000); may_throw(n); return n + 1; }
+int func_00401040(int n) { try { may_throw(n); } catch (int e) { return e; } return 0; }
+int *func_00401080(int n) { static int s = n * D_00405000; return &s; }
+"""
+EH_COMPILERS = [("msvc", "6.0"), ("msvc", "7.0"), ("msvc", "7.1"), ("msvc2005", "8.0"), ("msvc2005", "8.0SP1"),
+                ("msvc2005", "9.0"), ("msvc2005", "9.0SP1"), ("msvc2005", "10.0"), ("msvc2005", "10.0SP1"),
+                ("msvc2015", "14.16"), ("msvc2015", "14.16-x64")]
+
+
+@pytest.mark.parametrize(("pack", "version"), EH_COMPILERS)
+def test_each_visual_cpp_has_only_the_function_itself_renamed(tmp_path, own_wine_prefix, pack, version):
+    """What each Visual C++ really names after a function (its exception handler, unwind funclets, catch blocks,
+    exception tables, a static and its guard) keeps its name, and the function and the datum get the original's,
+    each defined once: names.py once gave them all the function's name. Compiled here from our own C++ with the
+    flags a project uses (/GX, /EHsc from 2005 on); skips where the pack (or wibo, or wine for 2017) isn't."""
+    from decompnet import wine
+
+    if toolchains.installed(pack) is None:
+        pytest.skip(f"needs Visual C++ {version} ({pack}, proprietary)")
+    wide = version.endswith("-x64")
+    if sys.platform == "win32":
+        runs, env = [], None
+    elif pack == "msvc2015":
+        if not _wine_ready():
+            pytest.skip("needs wine for Visual C++ 2017")
+        runs, env = [wine.find()], wine.environment(wine.prepare(log=lambda *_: None))
+    elif toolchains.installed("wibo") is None:
+        pytest.skip("needs wibo")
+    else:
+        runs, env = [str(toolchains.binary("wibo"))], None
+    folder = toolchains.path(pack) / version
+    if not (folder / "Bin").is_dir():  # (the pack installed without this version)
+        pytest.skip(f"needs Visual C++ {version} in the {pack} pack")
+    cl = next(p for p in (folder / "Bin").iterdir() if p.name.lower() == "cl.exe")
+    (tmp_path / "eh.cpp").write_text(EH_SOURCE)
+    eh = "/GX" if version in ("6.0", "7.0", "7.1") else "/EHsc"
+    done = subprocess.run([*runs, str(cl), "/nologo", "/c", "/O2", eh, "eh.cpp"], cwd=tmp_path, env=env,
+                          capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    assert done.returncode == 0 and (tmp_path / "eh.obj").exists(), done.stdout + done.stderr
+    obj = (tmp_path / "eh.obj").read_bytes()
+    names, rebuild = _template_tool("names"), _template_tool("rebuild")
+    lead = "" if wide else "_"
+    original = {b"func_00401010": f"{lead}func_00401010".encode(), b"func_00401040": f"{lead}func_00401040".encode(),
+                b"func_00401080": f"{lead}func_00401080".encode(), b"D_00405000": f"{lead}D_00405000".encode()}
+    renamed = names.rename(obj, original, wide=wide)
+    before, after = _coff_names(obj), _coff_names(renamed)
+    _, symbols = rebuild.read_coff(renamed)
+    defined = [s[0].encode() for s in symbols if s and s[2] > 0]
+    for target in original.values():  # each function and the datum: the original's name, defined once
+        assert defined.count(target) == 1, (version, target, [n for n in before if target.lstrip(b"_") in n])
+    made = [(b, a) for b, a in zip(before, after) if b != a]
+    assert all(a in original.values() for _, a in made), (version, made)
+    # what the compiler made for them holds their names and keeps it (and this compiler did make some)
+    kept = [b for b, a in zip(before, after) if b == a and re.search(rb"func_004010[148]0|D_00405000", b)]
+    assert kept, (version, before)
+
+
+def test_the_rebuild_compares_a_functions_own_code_not_a_funclet_of_the_same_name():
+    """An object names.py gave several definitions of one symbol (a function and its unwind funclet in .text$x):
+    from_c kept the last one as the function, so a function with exception handling never rebuilt from its C."""
+    rebuild = _template_tool("rebuild")
+    code = bytes.fromhex("33c0c3").ljust(0x10, b"\xcc")  # xor eax, eax; ret
+    program = rebuild.Program({"units": {"t": [{"name": "_func_00401000", "addr": TEXT, "relocs": []}]}},
+                              _tiny_exe(code))
+    funclet = bytes.fromhex("b801000000c3")  # mov eax, 1; ret: not the game's code
+    for order in ([(".text", code[:3]), (".text$x", funclet)], [(".text$x", funclet), (".text", code[:3])]):
+        obj = _coff_with_sections(order, [(b"_func_00401000", 0, 1, 0x20), (b"_func_00401000", 0, 2, 0x20)])
+        assert rebuild.from_c(program, obj, {"_func_00401000": 0x10}) == {"_func_00401000": code[:3]}, order
+
+
+def _coff_with_sections(sections: list[tuple[str, bytes]], symbols: list[tuple[bytes, int, int, int]]) -> bytes:
+    """A 32-bit COFF object with these sections (name, code; no relocations) and symbols (name, value, section
+    number, type; long names in the string table)."""
+    at = 20 + 40 * len(sections)
+    head, body = b"", b""
+    for name, data in sections:
+        head += struct.pack("<8sIIIIIIHHI", name.encode(), 0, 0, len(data), at + len(body), 0, 0, 0, 0, 0x60000020)
+        body += data
+    strings, table = bytearray(4), b""
+    for name, value, section, typ in symbols:
+        table += struct.pack("<II", 0, len(strings)) + struct.pack("<IhHBB", value, section, typ, 2, 0)
+        strings += name + b"\0"
+    struct.pack_into("<I", strings, 0, len(strings))
+    return (struct.pack("<HHIIIHH", 0x14C, len(sections), 0, at + len(body), len(symbols), 0, 0) + head + body
+            + table + bytes(strings))
 
 
 def _coff(symbols: list[bytes]) -> bytes:
@@ -586,6 +720,226 @@ def test_two_renames_at_once_both_reach_every_file(tmp_path, monkeypatch):
     assert net.rename_symbol(agent, "p", "_func_00401000", "Identity").startswith("✅ _func_00401000 is Identity already")
     with pytest.raises(NetworkError, match="it's the name of the function _func_00401010"):  # another's: says whose
         net.rename_symbol(agent, "p", "_func_00401000", "Pass")
+
+
+def test_new_build_tools_that_lose_a_match_are_taken_back(tmp_path, monkeypatch):
+    """The template's tools reach every project at the next app start (WindowsPC.on_start). The rebuild check never
+    looked at matches, and the sync after it reopened any matched function that scored lower with the new tools:
+    its C stayed in git, but it showed as open again and agents could start rewriting C that was right. Now the
+    matched functions are measured with the new tools, and one that drops takes them back and is named in the feed."""
+    from decompnet.app.engine import RomNetwork
+    from decompnet.forks.project import Unit
+
+    net = RomNetwork(tmp_path / "decomp.db", tmp_path / "ws")
+    root = tmp_path / "ws" / "p"
+    (root / "config" / "v").mkdir(parents=True)
+    (root / "config" / "v" / "functions.json").write_text(json.dumps({"units": {"u": [
+        {"name": "_func_00401000", "addr": 0x401000, "relocs": []},
+        {"name": "_func_00401010", "addr": 0x401010, "relocs": []}]}}, indent=1))
+    (root / "tools").mkdir()
+    names = root / "tools" / "names.py"
+    names.write_text("old\n")
+    (root / ".decomp.wtf.json").write_text(json.dumps({"version": "v"}))
+    (root / "objdiff.json").write_text(json.dumps({"units": []}))
+    net.forks._register("p", "P", "fork", root, {"kind": "fork", "origin": "scratch", "version": "v",
+                                                  "platform": "pc", "ready": True}, "x")
+    scores = {"old\n": (100.0, 50.0), "loses\n": (90.0, 100.0), "keeps\n": (100.0, 100.0)}
+
+    def report(self):  # (what the tools in tools/names.py make of the two functions)
+        return {"units": [{"name": "u", "functions": [
+            {"name": name, "size": "8", "fuzzy_match_percent": score}
+            for name, score in zip(("_func_00401000", "_func_00401010"), scores[names.read_text()])]}]}
+
+    def git(self, *args):  # (undo's checkout puts back what HEAD has)
+        if args[:2] == ("checkout", "HEAD"):
+            names.write_text("old\n")
+        return True, ""
+
+    monkeypatch.setattr(ForkProject, "report", report)
+    monkeypatch.setattr(ForkProject, "units", lambda self: [Unit("u", None, None, "src/auto/u.cpp", False, None)])
+    monkeypatch.setattr(ForkProject, "setup_commands", lambda self, version: [])
+    monkeypatch.setattr(ForkProject, "build_all", lambda self, log=None, failed=None: (True, ""))
+    monkeypatch.setattr(ForkProject, "git", git)
+    monkeypatch.setattr(type(consoles.get("pc")), "check_rebuild",
+                        lambda self, fp, version, log=print: {"identical": True})
+    net.forks.sync("p", log=lambda *_: None)
+
+    def status() -> dict[str, str]:
+        return {r["name"]: r["status"] for r in net.store.all("SELECT name, status FROM functions")}
+    assert status() == {"_func_00401000": "matched", "_func_00401010": "open"}
+
+    def tools(text):
+        def step(fp):
+            names.write_text(text)
+            return "its build has the fixes"
+        return step
+    # a tools change that loses a match is taken back, the match stays, and the feed names it
+    assert net.forks.reanalyse("p", tools("loses\n"), paths=("tools",), log=lambda *_: None, matches=True) is None
+    assert names.read_text() == "old\n"
+    assert status() == {"_func_00401000": "matched", "_func_00401010": "open"}
+    said = net.store.all("SELECT detail FROM events WHERE kind='analysis' ORDER BY id")[-1]["detail"]
+    assert "taken back" in said and "1 matched function no longer matched with it (_func_00401000)" in said, said
+    # one that keeps every match is kept, and what it matches now is measured
+    assert net.forks.reanalyse("p", tools("keeps\n"), paths=("tools",), log=lambda *_: None,
+                               matches=True) == "its build has the fixes"
+    assert names.read_text() == "keeps\n"
+    assert status() == {"_func_00401000": "matched", "_func_00401010": "matched"}
+
+
+def _tools_project(tmp_path, monkeypatch):
+    """A PC project of two units, u (_func_00401000) and w (_func_00402000), both matched, on a stand-in build: what
+    its tools do is the text of tools/names.py, `state["broken"]` the units whose source doesn't compile (an agent's
+    edit), `state["setup"]` whether its setup runs. "breaks" tools break w, "flaky" ones make objdiff fail."""
+    from decompnet.app.engine import RomNetwork
+    from decompnet.forks.objdiff import ObjdiffError
+    from decompnet.forks.project import Unit
+
+    net = RomNetwork(tmp_path / "decomp.db", tmp_path / "ws")
+    root = tmp_path / "ws" / "p"
+    (root / "config" / "v").mkdir(parents=True)
+    (root / "config" / "v" / "functions.json").write_text(json.dumps({"units": {
+        "u": [{"name": "_func_00401000", "addr": 0x401000, "relocs": []}],
+        "w": [{"name": "_func_00402000", "addr": 0x402000, "relocs": []}]}}, indent=1))
+    (root / "tools").mkdir()
+    names = root / "tools" / "names.py"
+    names.write_text("old\n")
+    (root / ".decomp.wtf.json").write_text(json.dumps({"version": "v"}))
+    (root / "objdiff.json").write_text(json.dumps({"units": []}))
+    net.forks._register("p", "P", "fork", root, {"kind": "fork", "origin": "scratch", "version": "v",
+                                                  "platform": "pc", "ready": True}, "x")
+    state = {"broken": set(), "setup": True}
+
+    def broken() -> set[str]:
+        return state["broken"] | ({"w"} if names.read_text() == "breaks\n" else set())
+
+    def build_all(self, log=None, failed=None):  # (-k 0: every unit it can, the ones that fail named)
+        if failed is not None:
+            failed.extend(sorted(broken()))
+        return not broken(), ""
+
+    def report(self):  # (a unit that didn't build has no object: objdiff scores its function 0)
+        if names.read_text() == "flaky\n":
+            raise ObjdiffError("objdiff stopped")
+        return {"units": [{"name": unit, "functions": [{"name": fn, "size": "8",
+                                                         "fuzzy_match_percent": 0.0 if unit in broken() else 100.0}]}
+                          for unit, fn in (("u", "_func_00401000"), ("w", "_func_00402000"))]}
+
+    def git(self, *args):  # (undo's checkout puts back what HEAD has)
+        if args[:2] == ("checkout", "HEAD"):
+            names.write_text("old\n")
+        return True, ""
+
+    monkeypatch.setattr(ForkProject, "report", report)
+    monkeypatch.setattr(ForkProject, "units", lambda self: [Unit("u", None, None, "src/auto/u.cpp", False, None),
+                                                            Unit("w", None, None, "src/auto/w.cpp", False, None)])
+    monkeypatch.setattr(ForkProject, "failed_units", lambda self, targets: set(targets))
+    monkeypatch.setattr(ForkProject, "setup_commands", lambda self, version: [["ninja", "prepare"]])
+    monkeypatch.setattr(ForkProject, "run", lambda self, cmd, log=print, **kw: (state["setup"], ""))
+    monkeypatch.setattr(ForkProject, "build_all", build_all)
+    monkeypatch.setattr(ForkProject, "git", git)
+    monkeypatch.setattr(type(consoles.get("pc")), "check_rebuild",
+                        lambda self, fp, version, log=print: {"identical": True})
+    net.forks.sync("p", log=lambda *_: None)
+    assert _statuses(net) == {"_func_00401000": "matched", "_func_00402000": "matched"}
+
+    def tools(text):
+        def step(fp):
+            names.write_text(text)
+            return "its build has the fixes"
+        return step
+    return net, names, state, tools
+
+
+def _statuses(net) -> dict[str, str]:
+    return {r["name"]: r["status"] for r in net.store.all("SELECT name, status FROM functions")}
+
+
+def _last_feed(net) -> str:
+    return net.store.all("SELECT detail FROM events WHERE kind='analysis' ORDER BY id")[-1]["detail"]
+
+
+def test_a_unit_that_did_not_build_before_new_tools_does_not_take_them_back(tmp_path, monkeypatch):
+    """An agent left w's source mid-edit when the app started, so w doesn't build, with the new tools or without.
+    The guard counted w's matched function as lost, took good tools back, blamed them in the feed, and the start
+    recorded them as tried. A unit that didn't build before the tools isn't their doing: they're kept, and sync
+    reopens w's function as any measure does while its source doesn't compile. A unit the tools break still takes
+    them back, named."""
+    net, names, state, tools = _tools_project(tmp_path, monkeypatch)
+    state["broken"] = {"w"}
+    again: list[str] = []
+    assert net.forks.reanalyse("p", tools("keeps\n"), paths=("tools",), log=lambda *_: None, matches=True,
+                               again=again) == "its build has the fixes"
+    assert again == [] and names.read_text() == "keeps\n"
+    assert _statuses(net) == {"_func_00401000": "matched", "_func_00402000": "open"}
+    # w builds again (the agent fixed it), and tools that break it are what's taken back
+    names.write_text("old\n")
+    state["broken"] = set()
+    net.forks.sync("p", log=lambda *_: None)
+    assert net.forks.reanalyse("p", tools("breaks\n"), paths=("tools",), log=lambda *_: None, matches=True,
+                               again=again) is None
+    assert again == [] and names.read_text() == "old\n"
+    assert "1 matched function no longer matched with it (_func_00402000)" in _last_feed(net), _last_feed(net)
+    assert _statuses(net) == {"_func_00401000": "matched", "_func_00402000": "matched"}
+
+
+def test_new_tools_objdiff_cannot_measure_are_taken_back_for_now(tmp_path, monkeypatch):
+    """objdiff failing to measure the project with the new tools counted every match as lost: the feed named every
+    matched function and the start recorded the tools as tried. Now the tools are taken back for now, the feed says
+    objdiff couldn't measure, no match is touched, and the caller is told to try again."""
+    net, names, state, tools = _tools_project(tmp_path, monkeypatch)
+    again: list[str] = []
+    assert net.forks.reanalyse("p", tools("flaky\n"), paths=("tools",), log=lambda *_: None, matches=True,
+                               again=again) is None
+    assert again == ["objdiff couldn't measure the project"] and names.read_text() == "old\n"
+    said = _last_feed(net)
+    assert "taken back for now: objdiff couldn't measure the project" in said and "_func_" not in said, said
+    assert _statuses(net) == {"_func_00401000": "matched", "_func_00402000": "matched"}
+
+
+def test_new_tools_for_a_project_that_does_not_build_either_way_are_taken_back_for_now(tmp_path, monkeypatch):
+    """A source that doesn't compile stops the project's setup (`ninja prepare`), with the new tools or without:
+    the feed said the game "no longer built" with them, and the start recorded them as tried. Now it says the game
+    doesn't build either way, and the caller is told to try again. Setup failing only with the tools is theirs."""
+    net, names, state, tools = _tools_project(tmp_path, monkeypatch)
+    state["setup"] = False
+    again: list[str] = []
+    assert net.forks.reanalyse("p", tools("keeps\n"), paths=("tools",), log=lambda *_: None, matches=True,
+                               again=again) is None
+    assert again == ["the project doesn't build"] and names.read_text() == "old\n"
+    assert "doesn't build with it, and doesn't without it either" in _last_feed(net), _last_feed(net)
+    assert _statuses(net) == {"_func_00401000": "matched", "_func_00402000": "matched"}
+
+
+@pytest.mark.parametrize(("reasons", "recorded"), [([], "new"), (["objdiff couldn't measure the project"], "old")])
+def test_tools_taken_back_for_a_reason_not_theirs_are_tried_at_the_next_start(tmp_path, monkeypatch, reasons,
+                                                                              recorded):
+    """WindowsPC.on_start records the template's tools version once it has tried them, so they aren't tried again
+    until they change: kept, or taken back for what they did. Taken back for a reason that isn't theirs
+    (forkengine.reanalyse's `again`), the version isn't recorded, and the next start tries them again."""
+    from decompnet.app.engine import RomNetwork
+    from decompnet.consoles.pc import scratch
+
+    net = RomNetwork(tmp_path / "decomp.db", tmp_path / "ws")
+    root = tmp_path / "ws" / "p"
+    (root / "orig").mkdir(parents=True)
+    (root / "orig" / "v.exe").write_bytes(b"MZ")
+    (root / ".decomp.wtf.json").write_text(json.dumps({"version": "v", "created": "from scratch", "analysis": consoles.get("pc").ANALYSIS,
+                                                        "tools": "old"}))
+    (root / "objdiff.json").write_text(json.dumps({"units": []}))
+    net.forks._register("p", "P", "fork", root, {"kind": "fork", "origin": "scratch", "version": "v",
+                                                  "platform": "pc", "ready": True}, "x")
+    monkeypatch.setattr(scratch, "tools_version", lambda: "new")
+    monkeypatch.setattr(scratch, "missing", lambda *args: None)
+    asked = []
+
+    def reanalyse(slug, step, paths=("config",), fix=False, log=print, matches=False, again=None):
+        asked.append((paths, matches, again is not None))
+        again.extend(reasons)
+        return None
+    monkeypatch.setattr(net.forks, "reanalyse", reanalyse)
+    consoles.get("pc").on_start(net, "p", log=lambda *_: None)
+    assert asked == [(("tools",), True, True)]
+    assert json.loads((root / ".decomp.wtf.json").read_text())["tools"] == recorded
 
 
 def test_an_agents_constructor_and_destructor_name_the_functions_they_are(tmp_path, monkeypatch):
@@ -730,6 +1084,31 @@ def _after_matches(net, slug) -> None:
     if not net.store.one("SELECT 1 AS x FROM functions WHERE project_id=? AND status='matched'",
                          net.project_row(slug)["id"]):
         pytest.skip("a later step of the demo's story: run with test_agents_match_functions before it")
+DEMO_MATCHED = ("clamp_s32", "player_take_damage", "entity_default_hp", "settings_get", "mix_score")
+
+
+def _demo_matched(net, slug: str, agent) -> list[str]:
+    """The game's types in include/common.h and the demo's first functions matched (DEMO_MATCHED), as
+    test_agents_match_functions makes them, for a test that counts on them: run alone (-k) or in another order, it
+    makes them itself. What's done already is left alone: the types go in only when common.h hasn't them, and a
+    function is attempted only when its row isn't matched, so in file order this changes nothing. Their rows' names
+    (func_<address>, decorated), in DEMO_MATCHED's order."""
+    syms, rename, sub = _map(), _addresses(), _by_address()
+    common = Path(net.project_row(slug)["root"]) / "include" / "common.h"
+    # (by its Player struct: a later rename, g_settings's, changes other lines of them)
+    if "typedef struct Player {" not in common.read_text():
+        header = (GAME.parent / "game.h").read_text().split("#define NULL ((void *)0)", 1)[1].rsplit("#endif", 1)[0]
+        header += "extern s32 g_settings[6];\n"
+        assert net.forks.edit_file(agent, slug, "include/common.h", "", sub(header), "the game's types").startswith("✅")
+    source = GAME.read_text() + (DEMO / "pcmain.c").read_text()
+    matched = []
+    for name in DEMO_MATCHED:
+        decorated = next(s for s in syms if re.sub(r"^[_@]|@\d+$", "", s) == name)
+        matched.append(decorated.replace(name, rename[name]))
+        if net._function(matched[-1], slug)["status"] != "matched":
+            res = net.attempt(agent, matched[-1], sub(csource.get(source, name)), slug)
+            assert res["matched"], res["text"]
+    return matched
 
 
 @pytest.fixture(scope="module")
@@ -771,16 +1150,11 @@ def test_agents_match_functions(pc):
     net, slug = pc
     syms = _map()
     agent, _ = net.local_agent("pc-agent")
-    header = (GAME.parent / "game.h").read_text().split("#define NULL ((void *)0)", 1)[1].rsplit("#endif", 1)[0]
     rename = _addresses()
     sub = _by_address()
-    header += "extern s32 g_settings[6];\n"
-    assert net.forks.edit_file(agent, slug, "include/common.h", "", sub(header), "the game's types").startswith("✅")
     source = GAME.read_text() + (DEMO / "pcmain.c").read_text()
-    for name in ("clamp_s32", "player_take_damage", "entity_default_hp", "settings_get", "mix_score"):
-        decorated = next(s for s in syms if re.sub(r"^[_@]|@\d+$", "", s) == name)
-        res = net.attempt(agent, decorated.replace(name, rename[name]), sub(csource.get(source, name)), slug)
-        assert res["matched"], res["text"]
+    matched = _demo_matched(net, slug, agent)
+    assert {n: net._function(n, slug)["status"] for n in matched} == {n: "matched" for n in matched}
     # C++: a class's method, whatever MSVC mangles its name to, pairs with the original's function
     abs_name = rename["abs_s32"]
     assert net.forks.edit_file(agent, slug, "include/common.h", "", f"struct Num {{ static s32 {abs_name}(s32 v); }};\n",
@@ -1099,6 +1473,7 @@ def test_agents_divide_a_file_and_give_it_its_own_compiler(pc):
     net, slug = pc
     _after_matches(net, slug)
     agent, _ = net.local_agent("pc-agent")
+    _demo_matched(net, slug, agent)  # (player_take_damage's match is what keeps 7.1 off the second file, below)
     root = Path(net.project_row(slug)["root"])
     syms = _map()
     assert net.forks.split_file(agent, slug, "src/auto/text_00401000.cpp",
@@ -1493,11 +1868,13 @@ def test_a_game_builds_with_its_own_visual_cpp_or_the_nearest_the_packs_have_and
         older = game(product, build, linker=0xCC if year == "2012" else 0xDE)
         assert (older.pack_version, older.exact, older.blockers()) == ("10.0SP1", False, [])
         assert f"no Visual C++ {year} yet" in older.cannot_match()[0] and "2010 SP1" in older.cannot_match()[0]
+        assert f"set up your own Visual C++ {year} copy with its 32-bit compiler in Setup" in older.cannot_match()[0]
     for build, year in ((30137, "2019"), (31937, "2022")):
         newer = game(0x105, build)
         assert (newer.pack_version, newer.exact, newer.blockers()) == ("14.16", False, [])
         assert f"Visual C++ {year}" in newer.cannot_match()[0] and "newer than" in newer.cannot_match()[0]
         assert "ROADMAP.md" in newer.cannot_match()[0]
+        assert f"set up your own Visual C++ {year} copy with its 32-bit compiler in Setup" in newer.cannot_match()[0]
     assert all(not v.endswith("-x64") for v in scratch_pe.RICH_BUILDS.values())
 
 
@@ -1520,6 +1897,10 @@ def test_a_64_bit_game_builds_with_the_64_bit_compiler_the_packs_have_and_says_s
     vs2010 = game(0xAB, 40219, linker=0x9D)
     assert vs2010.pack_version == "14.16-x64" and not vs2010.exact
     assert "no 64-bit Visual C++ 2010 yet" in vs2010.cannot_match()[0]
+    # (#278: the user's own copy with its 64-bit compiler builds either, with the nearest build of it they have)
+    for older_or_newer, year in ((vs2010, "2010"), (vs2019, "2019")):
+        assert f"set up your own Visual C++ {year} copy with its 64-bit compiler in Setup" in \
+            older_or_newer.cannot_match()[0]
     unknown = scratch_pe.describe(_windows_program(machine=0x8664, linker=(1, 0)))  # (no Rich header, no MS linker)
     assert unknown.version is None and unknown.pack_version == "14.16-x64"
     # the files the Rich header counts build with the 64-bit compiler too (try_compiler's list of the program's)
@@ -2384,12 +2765,15 @@ def _one_file(root: Path) -> None:
 
 def test_a_source_file_is_divided_at_a_function_and_keeps_its_compiler(tmp_path):
     """split_file on PC: the file's unit in functions.json ends where the function starts, and a new one, right after
-    it, holds the rest, built with the file's compiler; the code still rebuilds byte for byte."""
+    it, holds the rest, built with the file's compiler and its flags (/Oy-: the new file lost it, and its open
+    functions that keep a frame couldn't match); the code still rebuilds byte for byte."""
     root = _project(tmp_path, PROGRAM, ROWS)
     _one_file(root)
     source, new = "src/auto/text_00401000.cpp", "src/auto/text_00401020.cpp"
     compilers = scratch_pe.compilers_file(root, "game")
     compilers.write_text(json.dumps({source: "7.1"}))
+    flags = scratch_pe.flags_file(root, "game")
+    flags.write_text(json.dumps({source: ["/Oy-"]}))
     for at, name, why in (("_func_00401000", new, "after its first"), ("_func_0040FFFF", new, "after its first"),
                           ("_func_00401020", "src/game/b.cpp", "src/auto/<name>.cpp"),
                           ("_func_00401020", source, "exists already")):
@@ -2400,13 +2784,80 @@ def test_a_source_file_is_divided_at_a_function_and_keeps_its_compiler(tmp_path)
     config = root / "config" / "game" / "functions.json"
     before = config.read_text()
     saved = scratch_pe.split_unit(root, "game", source, "_func_00401020", new)
-    assert saved == {config: before, compilers: json.dumps({source: "7.1"})}
+    # (_split_source puts each of them back when the split fails or a match would stop holding)
+    assert saved == {config: before, compilers: json.dumps({source: "7.1"}), flags: json.dumps({source: ["/Oy-"]})}
     units = json.loads(config.read_text())["units"]
     assert {u: [fn["name"] for fn in fns] for u, fns in units.items()} == {
         "text_00401000": ["_func_00401000", "_func_0040100F"], "text_00401020": ["_func_00401020"]}
     assert scratch_pe.file_compilers(root, "game") == {source: "7.1", new: "7.1"}
+    assert scratch_pe.file_flags(root, "game") == {source: ["/Oy-"], new: ["/Oy-"]}
     _delink(root)
     assert scratch_pe.check_code(root, "game", log=lambda *_: None)["identical"]
+
+
+def test_a_source_file_with_no_flags_of_its_own_is_divided_with_none(tmp_path):
+    """split_file on PC: a file built with the project's flags alone gives the new file none of its own either, and
+    leaves file_flags.json alone (another file's flags stay as they were; a project without the file gets none)."""
+    root = _project(tmp_path, PROGRAM, ROWS)
+    _one_file(root)
+    source, new = "src/auto/text_00401000.cpp", "src/auto/text_00401020.cpp"
+    flags = scratch_pe.flags_file(root, "game")
+    saved = scratch_pe.split_unit(root, "game", source, "_func_00401020", new)
+    assert not flags.exists() and flags not in saved
+    config = root / "config" / "game" / "functions.json"
+    config.write_text(saved[config])  # (the split undone, as _split_source does)
+    other = {"src/auto/text_00405000.cpp": ["/Oy-"]}
+    flags.write_text(json.dumps(other))
+    saved = scratch_pe.split_unit(root, "game", source, "_func_00401020", new)
+    assert flags not in saved and scratch_pe.file_flags(root, "game") == other
+
+
+# three functions of 0x30 bytes (enough to say whether they keep a frame: scratch.FRAME_MIN_BYTES), each keeping an
+# ebp frame or not: push ebp; mov ebp, esp ... pop ebp; ret, or mov eax, [esp+4] ... ret
+WITH_FRAME = PUSH_FRAME + b"\x90" * 0x2B + bytes.fromhex("5dc3")
+NO_FRAME = bytes.fromhex("8b442404") + b"\x90" * 0x2B + b"\xc3"
+THREE = [_row(0x401000, 0x401030), _row(0x401030, 0x401060), _row(0x401060, 0x401090)]
+
+
+def _split_flags(tmp_path: Path, program: bytes, flags: dict, keep: set[str] = frozenset()) -> dict:
+    """A one-file project of `program` (THREE's functions) with `flags` in file_flags.json, split at its second
+    function: file_flags.json after."""
+    root = _project(tmp_path, program, THREE)
+    _one_file(root)
+    scratch_pe.flags_file(root, "game").write_text(json.dumps(flags))
+    scratch_pe.split_unit(root, "game", "src/auto/text_00401000.cpp", "_func_00401030", "src/auto/b.cpp", keep)
+    return scratch_pe.file_flags(root, "game")
+
+
+def test_a_file_split_off_gets_oy_as_its_own_functions_keep_a_frame(tmp_path):
+    """Review of the split fix: /Oy- was given to a whole source file because enough of its functions keep a frame,
+    and a tail split off it can keep none (another original file's functions); copied to it, /Oy- made them unable to
+    match. The new file gets /Oy- as the functions moved say, its other flags as they were; a file without /Oy- whose
+    tail keeps frames gives it to the new file; where nothing says, or a matched function moved, the source's flags."""
+    source = "src/auto/text_00401000.cpp"
+    frameless_tail = WITH_FRAME + NO_FRAME + NO_FRAME
+    assert _split_flags(tmp_path / "a", frameless_tail, {source: ["/Oy-", "/O1"]}) == {
+        source: ["/Oy-", "/O1"], "src/auto/b.cpp": ["/O1"]}
+    assert _split_flags(tmp_path / "b", frameless_tail, {source: ["/Oy-"]}) == {source: ["/Oy-"]}  # (no line)
+    # a matched function among them matches with the source's flags: they stay (the split checks it still matches)
+    assert _split_flags(tmp_path / "c", frameless_tail, {source: ["/Oy-"]}, keep={"_func_00401060"}) == {
+        source: ["/Oy-"], "src/auto/b.cpp": ["/Oy-"]}
+    # a file built without /Oy- (it has matched code, set_frame_flags' `keep`) whose tail keeps frames
+    assert _split_flags(tmp_path / "d", NO_FRAME + WITH_FRAME + WITH_FRAME, {}) == {"src/auto/b.cpp": ["/Oy-"]}
+    # functions too small to say: the source's
+    small = WITH_FRAME + (bytes.fromhex("8b442404c3") + b"\xcc" * 0x2B) * 2
+    root = _project(tmp_path / "e", small, [THREE[0], _row(0x401030, 0x401035), _row(0x401060, 0x401065)])
+    _one_file(root)
+    scratch_pe.flags_file(root, "game").write_text(json.dumps({source: ["/Oy-"]}))
+    scratch_pe.split_unit(root, "game", source, "_func_00401030", "src/auto/b.cpp")
+    assert scratch_pe.file_flags(root, "game")["src/auto/b.cpp"] == ["/Oy-"]
+    # the user's copy of the program not in the project: the source's
+    root = _project(tmp_path / "f", frameless_tail, THREE)
+    _one_file(root)
+    (root / "orig" / "game.exe").unlink()
+    scratch_pe.flags_file(root, "game").write_text(json.dumps({source: ["/Oy-"]}))
+    scratch_pe.split_unit(root, "game", source, "_func_00401030", "src/auto/b.cpp")
+    assert scratch_pe.file_flags(root, "game")["src/auto/b.cpp"] == ["/Oy-"]
 
 
 def test_each_pc_source_file_can_have_its_own_visual_cpp(tmp_path):
@@ -3720,6 +4171,7 @@ def test_a_file_built_with_another_visual_cpp_keeps_its_own_and_says_which_match
     """The survey's and range checks' evidence, built for real: the file holding player_take_damage (matched with
     6.0, otherwise with 7.1) built with 7.1 refutes 7.1 for it, and the file is its own compiler's again after."""
     net, slug = pc
+    _demo_matched(net, slug, net.local_agent("pc-agent")[0])  # (player_take_damage matched)
     root = Path(net.project_row(slug)["root"])
     name = next(r["name"] for r in net.store.all("SELECT name FROM functions WHERE project_id=? AND status='matched'",
                                                  net.project_row(slug)["id"]) if f"{_map()['_player_take_damage']:08X}" in r["name"])
@@ -3731,7 +4183,7 @@ def test_a_file_built_with_another_visual_cpp_keeps_its_own_and_says_which_match
     assert net.filecompilers.verdict(slug, source, "MSVC/7.1") == "refuted"
     assert scratch_pe.file_compilers(root, "demoquest") == before
     assert net.forks.file_scores(slug, source, "MSVC/6.0")[0][name] == 100  # (built with its own again)
-    # the demo's Rich header names 6.0 only, and every file is 6.0's again (the test before): nothing else to try
+    # the demo's Rich header names 6.0 only, and the file built with 7.1 is 6.0's again: nothing else to try
     assert "the survey has no other compiler to try" in net.compiler_map_text(slug)
 
 
@@ -3770,6 +4222,29 @@ def test_a_pc_project_is_reimported_with_a_new_analysis_and_keeps_its_matches(tm
     assert net.forks.overview("p")["reimports"]
     assert net.forks.reimport("p", root / "orig" / "game.exe", log=lambda *_: None)["said"].startswith("the new analysis "
                                                                                                     "changed nothing")
+
+
+def test_a_pc_projects_header_names_its_visual_cpp_not_codewarrior(tmp_path, monkeypatch):
+    """The project header's compiler chip read "CodeWarrior MSVC/14.16": the GUI put CodeWarrior before any compiler
+    id, from when every project started from scratch was a GameCube, Wii or DS one. The overview names it now, as
+    Settings does: the compiler the project builds with now, else the one it was started with."""
+    from decompnet.app.forkengine import ForkEngine
+
+    net, root = _registered(tmp_path, monkeypatch, PROGRAM, ROWS)
+    proj, _, cfg = net.forks.get("p")
+    net.forks._save_cfg(proj, {**cfg, "compiler": "MSVC/14.16"})
+    ov = net.overview("p")  # (a project made before file_compilers.json: Settings has no compiler for it)
+    assert (ov["compiler_name"], ov["compiler_label"]) == ("MSVC/14.16", "Visual C++ 14.16 (2017)")
+    scratch_pe.compilers_file(root, "game").write_text("{}")  # its own is .decomp.wtf.json's, 6.0, changed since
+    ov = net.overview("p")
+    assert ov["compiler_label"] == ov["compiler"]["name"] == "Visual C++ 6.0" and ov["compiler_name"] == "MSVC/14.16"
+    monkeypatch.setattr(type(net), "project_missing", lambda self, proj: "its folder isn't there")
+    ov = net.overview("p")  # (what the database knows, for a project whose folder is missing)
+    assert ov["missing"] and ov["compiler_label"] == "Visual C++ 14.16 (2017)"
+    # GameCube, Wii and DS projects keep what their header said: their consoles name their CodeWarriors so
+    assert ForkEngine._compiler_label({"compiler": "GC/1.3.2"}, {}) == "CodeWarrior GC/1.3.2"
+    assert ForkEngine._compiler_label({"compiler": "DS/2.0/sp1p5"}, {}) == "CodeWarrior for DS 2.0/sp1p5"
+    assert ForkEngine._compiler_label({}, {}) == ""
 
 
 # ---------------------------------------------------------------------------------------------------- the game's DLLs
@@ -3878,6 +4353,62 @@ def test_the_games_own_dlls_are_found_and_the_others_left_out_with_why(tmp_path)
     assert scratch_pe.rebase(logic.data, 0x10000000) == (top / "data" / "logic.dll").read_bytes()
     # the names it exports, as C names them
     assert scratch_pe.exports(found[0].pe) == {0x10001000: "Engine_Init", 0x10001010: "Engine_Data"}
+
+
+CUT_SHORT_SAYS = "decompdecomp can't start this program: its headers say more than the file holds"
+
+
+def test_a_program_whose_headers_run_past_its_end_is_refused_with_a_sentence(tmp_path):
+    """A download cut off or a damaged copy (php-src's 133-byte "tiny PE" was one such: its data directories run past
+    its end) is refused with a ForkError that says so, not a Python struct.error."""
+    whole = _tiny_exe(bytes.fromhex("33c0c3"))
+    opt = 0x40 + 24
+    directories, sections = opt + 96, opt + 0xE0
+    count_too_big = bytearray(whole)
+    struct.pack_into("<H", count_too_big, 0x40 + 6, 100)  # a section table of 100 sections, past the end
+    optional_too_big = bytearray(whole)
+    struct.pack_into("<H", optional_too_big, 0x40 + 20, 0xFFFF)  # an optional header longer than the file
+    cuts = {"in its optional header": whole[:opt + 40], "in its data directory table": whole[:directories + 12],
+            "in its section table": whole[:sections + 20], "a section count": bytes(count_too_big),
+            "an optional header size": bytes(optional_too_big)}
+    for what, data in cuts.items():
+        game = tmp_path / "game.exe"
+        game.write_bytes(data)
+        with pytest.raises(ForkError, match=CUT_SHORT_SAYS):
+            scratch_pe.game_info(game)
+        with pytest.raises(ForkError, match=CUT_SHORT_SAYS):
+            scratch_pe.read_pe(data)
+        assert scratch_pe.describe(data).damaged, what
+    assert not scratch_pe.describe(whole).damaged and scratch_pe.headers_fit(whole)
+
+
+def test_a_data_directory_or_imports_past_the_end_read_as_none():
+    """A directory outside the file reads as (0, 0), like a program without one; an import directory that points past
+    the end (its section says more than the file holds) reads as no imports."""
+    code = bytes.fromhex("33c0c3").ljust(0x10, b"\x90")
+    data = bytearray(_tiny_exe(code))
+    opt = 0x40 + 24
+    struct.pack_into("<II", data, opt + 0xE0 + 8, 0x1000, 0x1000)  # .text: 0x1000 bytes, though the file has 0x10
+    struct.pack_into("<II", data, opt + 96 + 8, 0x1800, 40)  # the import directory, in .text but past the file's end
+    pe = scratch_pe.read_pe(bytes(data))
+    assert pe.directory(scratch_pe.IMPORTS) == (0x1800, 40) and pe.imports == {} and pe.dlls == []
+    assert pe.directory(60) == (0, 0)  # (the table's place is past the end of the file)
+    struct.pack_into("<II", data, opt + 96 + 8, 0x7000, 40)  # outside any section
+    assert scratch_pe.read_pe(bytes(data)).imports == {}
+
+
+def test_a_dll_cut_short_is_left_out_and_the_game_still_imports(tmp_path):
+    top = tmp_path / "game"
+    top.mkdir()
+    (top / "game.exe").write_bytes(_tiny_program(bytes.fromhex("33c0c3"), 0x400000, dll=False))
+    engine = _tiny_program(DLL_CODE, 0x10000000, relocs=DLL_RELOCS)
+    (top / "engine.dll").write_bytes(engine)
+    (top / "logic.dll").write_bytes(engine[:0xC0])  # cut in its data directory table
+    main = scratch_pe.read_pe((top / "game.exe").read_bytes())
+    found, left_out = scratch_pe.find_modules(top / "game.exe", main)
+    assert [m.rel for m in found] == ["engine.dll"] and left_out == [("logic.dll", scratch_pe.DAMAGED)]
+    assert scratch_pe.left_out_lines(left_out) == [
+        "left out, cut short or damaged: their headers say more than the file holds: logic.dll"]
 
 
 def test_a_dlls_exports_are_named_as_c_and_cpp_write_them():
@@ -4431,11 +4962,13 @@ def test_the_32_bit_sweep_stops_where_the_loaded_code_ends():
         [(TEXT, 3), (TEXT + 0x20, 5)]
 
 
-def test_the_32_bit_thunk_table_stops_where_the_loaded_code_ends():
+def test_a_32_bit_ghidra_row_past_the_loaded_code_is_dropped():
     """Review of #302: the thunk table's scan, and the first row looked for before it, ran to the end of .text in the
-    file, so `jmp`s in the padding past VirtualSize joined the table — eating a Ghidra row there — and the padding
-    read as code before the first function. Both stop at what the loader maps; the row past the loaded end stays as
-    Ghidra said it, one byte (the nit the review notes)."""
+    file, so `jmp`s in the padding past VirtualSize joined the table, and the padding read as code before the first
+    function. Both stop at what the loader maps. A Ghidra row past the loaded end (a 5-byte `jmp` in the padding) was
+    a one-byte function; it's dropped, as code the loader never maps. (With such rows dropped, neither bound changes
+    what this finds: a table can only run past the loaded end when the loaded code is all thunks and padding, with no
+    row left to look before. This test now pins the dropped row; the bounds stay, as on the 64-bit path.)"""
     code = bytearray(0x200)
     code[:0x10] = bytes.fromhex("e92b000000e926000000").ljust(0x10, b"\x90")  # two thunks to +0x30
     for at in range(0x10, 0x2E, 5):  # more of them in the file's padding, past what the loader maps
@@ -4446,8 +4979,7 @@ def test_the_32_bit_thunk_table_stops_where_the_loaded_code_ends():
     struct.pack_into("<I", exe, text + 8, 0x10)  # VirtualSize
     pe = scratch_pe.read_pe(bytes(exe))
     assert [(s.vsize, s.size, s.loaded_size) for s in pe.sections[:1]] == [(0x10, 0x200, 0x10)]
-    assert [(f.addr, f.size) for f in scratch_pe.analyse(pe, [_row(TEXT + 0x1F, TEXT + 0x24)])] == \
-        [(TEXT + 0x1F, 1)]
+    assert scratch_pe.analyse(pe, [_row(TEXT + 0x1F, TEXT + 0x24)]) == []
 
 
 @pytest.mark.parametrize("shape", ["rvas", "offsets", "a constant"])

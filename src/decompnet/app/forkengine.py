@@ -290,6 +290,7 @@ class _TreeLock:
 
 
 BATCH_UNITS = 16  # units one run of a project's build takes at most
+LOST_SHOWN = 10  # matched functions a build tools change that was taken back names in the project's feed
 
 
 class _UnitBuilds:
@@ -1900,16 +1901,56 @@ class ForkEngine:
             return None
         return consoles.get(cfg.get("platform")).analyse_unanalysed(self.net, slug, log=log)
 
-    def reanalyse(self, slug: str, step, paths=("config",), fix=False, baseline=False, log=print) -> str | None:
+    def _matched_now(self, proj) -> dict[tuple[str, str, int], str]:
+        """The project's matched functions, by (unit, symbol, nth) as sync keys them: their names."""
+        return {(r["unit"], self._meta(r).get("symbol"), self._meta(r).get("nth", 0)): r["name"]
+                for r in self.net.store.all("SELECT * FROM functions WHERE project_id=? AND status='matched'",
+                                            proj["id"])}
+
+    def _lost_matches(self, fp: ForkProject, matched: dict[tuple[str, str, int], str], broken_before: set[str],
+                      log=print):
+        """Build the whole project and measure it: the matched functions that don't match now (a unit that no
+        longer builds, a function its report no longer has or scores below 100%), by name, with the report and the
+        units that didn't build, for sync to take as they are. A function in a unit that didn't build before the
+        change either (`broken_before`: a source an agent left mid-edit) isn't counted: that isn't the change's
+        doing, and sync reopens it as it does without one. A report objdiff can't make raises (ObjdiffError,
+        ForkError): what the change did can't be told then."""
+        failed: list[str] = []
+        fp.build_all(log=log, failed=failed)
+        rep = fp.report()
+        broken = fp.failed_units(failed)
+        data = {u.name: _data_symbols(u.target) for u in fp.units()}
+        scores: dict[tuple[str, str, int], float] = {}
+        nth: dict[tuple[str, str], int] = defaultdict(int)
+        for u in rep.get("units", []):
+            for f in u.get("functions", []):
+                if f["name"] in data.get(u["name"], ()):
+                    continue
+                k = nth[(u["name"], f["name"])]
+                nth[(u["name"], f["name"])] += 1
+                scores[(u["name"], f["name"], k)] = float(f.get("fuzzy_match_percent") or 0)
+        lost = sorted(name for key, name in matched.items()
+                      if key[0] not in broken_before and (key[0] in broken or scores.get(key, 0) < 100))
+        return lost, rep, broken
+
+    def reanalyse(self, slug: str, step, paths=("config",), fix=False, baseline=False, log=print, matches=False,
+                  again: list[str] | None = None) -> str | None:
         """A console's improved analysis of its games, applied to a project made before it (Console.on_start): `step`
         changes the project's `paths` (its config, its build tools; its source files keep their ranges, so the work in
         them stays) and may add files (source files for code it found), and says what it found, as a sentence, or None
         when there's nothing to change. The project is set up again and, where the
         console checks its rebuild, the game rebuilt: a rebuild identical before and not after takes the change back,
         and so does one that differs otherwise than before, unless `fix` (a fix to its build, which may mend part).
-        The project's feed says what happened. Returns the sentence (None: nothing changed). `baseline`: with no
-        rebuild recorded, it's measured first, so one that already differed (a match judged wrongly) isn't taken for
-        the change's doing; without, a step is kept only when the rebuild is identical."""
+        `baseline`: with no rebuild recorded, it's measured first, so one that already differed (a match judged
+        wrongly) isn't taken for the change's doing; without, a step is kept only when the rebuild is identical.
+        `matches` (a change to its build tools): every function that matched before is measured again, and one that
+        no longer matches takes the change back too. The rebuild check never looks at matches, and the sync after it
+        would reopen them, so agents would start rewriting C that was right. A unit that didn't build before the
+        change either doesn't count against it (_lost_matches).
+        `again`: a change taken back for a reason that isn't its own is said there (the project didn't build without
+        it either, or objdiff couldn't measure it with it), so the caller can try it again later rather than count it
+        as tried; it stays empty when the change was kept or the change itself was the reason.
+        The project's feed says what happened. Returns the sentence (None: nothing changed)."""
         proj, fp, cfg = self.get(slug)
         console = consoles.get(cfg.get("platform"))
         # the manifest's, as check_rom: the config may hold the game's id ("C32P"), and the build's folder is "c32p"
@@ -1937,14 +1978,22 @@ class ForkEngine:
                 fine = fine and (ok or ninja and bool(found))  # (a ninja that failed naming nothing: its own error)
             return fine
 
+        measured, broken = None, set()  # (the report the matches were measured by: sync takes it)
+        later = " for now" if again is not None else ""
         with self._tree(proj).exclusive(), self._build_lock(proj):
             self._put_back_config(proj, fp)  # (a try's leftover isn't committed with this change)
             before = (fp.manifest or {}).get("rebuild") or \
                 (console.check_rebuild(fp, version, log=log) if checks and baseline else {})
             # What doesn't build already isn't the step's doing: an agent's attempt that doesn't compile, left in a
             # file, failed the setup, and a Visual C++ 6.0 debug build's flags for 1,540 files were taken back for it
-            broken: list[str] = []
-            set_up(broken)
+            unbuilt: list[str] = []
+            set_up(unbuilt)
+            matched = self._matched_now(proj) if matches else {}
+            broken_before: set[str] = set()
+            if matched:  # (what doesn't build before the change isn't its doing: a source an agent left mid-edit)
+                failed: list[str] = []
+                fp.build_all(log=log, failed=failed)
+                broken_before = fp.failed_units(failed)
             there = untracked()
             try:
                 said = step(fp)
@@ -1955,20 +2004,45 @@ class ForkEngine:
                 if said is None:
                     return None
                 failed: list[str] = []
-                new_failures = sorted(set(failed) - set(broken)) if (fine := set_up(failed)) else []
+                new_failures = sorted(set(failed) - set(unbuilt)) if (fine := set_up(failed)) else []
                 setup = [fine and not new_failures]
                 after = console.check_rebuild(fp, version, log=log) if checks and all(setup) else {"identical": None}
                 # the config says more about the same bytes: a rebuild that differs where it didn't is its doing
                 kept = all(setup) and (not checks or after.get("identical") or not before.get("identical") and (
                     fix or after.get("detail") == before.get("detail")))
+                lost, unmeasured = [], None
+                if kept and matched:
+                    try:
+                        lost, measured, broken = self._lost_matches(fp, matched, broken_before, log=log)
+                    except (ObjdiffError, ForkError) as e:
+                        unmeasured = str(e)
+                    kept = not lost and unmeasured is None
                 if not kept:
                     undo()
-                    for cmd in fp.setup_commands(version):
-                        fp.run(cmd, log=log)
-                    said = (f"a new analysis of the game ({said}) was taken back: the game "
-                            f"{'no longer rebuilt byte for byte' if all(setup) else 'no longer built'} with it"
-                            + (f" ({', '.join(new_failures[:5])}{' and more' if len(new_failures) > 5 else ''} "
-                               "didn't build)" if new_failures else ""))
+                    restored = [fp.run(cmd, log=log)[0] for cmd in fp.setup_commands(version)]
+                    if lost or unmeasured is not None:  # (the objects go back to what the old ones made)
+                        fp.build_all(log=log)
+                    if unmeasured is not None:
+                        said = (f"a new analysis of the game ({said}) was taken back{later}: objdiff couldn't "
+                                f"measure the project with it, so its matches couldn't be checked ({unmeasured})")
+                        if again is not None:
+                            again.append("objdiff couldn't measure the project")
+                    elif lost:
+                        shown = ", ".join(lost[:LOST_SHOWN]) + (f" and {len(lost) - LOST_SHOWN} more"
+                                                               if len(lost) > LOST_SHOWN else "")
+                        said = (f"a new analysis of the game ({said}) was taken back: {len(lost)} matched "
+                                f"function{'s' * (len(lost) != 1)} no longer matched with it ({shown})")
+                    elif not all(setup) and not new_failures and not all(restored):
+                        # (a source that doesn't compile stops the build)
+                        said = (f"a new analysis of the game ({said}) was taken back{later}: the game doesn't build "
+                                "with it, and doesn't without it either, so that isn't its doing")
+                        if again is not None:
+                            again.append("the project doesn't build")
+                    else:
+                        said = (f"a new analysis of the game ({said}) was taken back: the game "
+                                f"{'no longer rebuilt byte for byte' if all(setup) else 'no longer built'} with it"
+                                + (f" ({', '.join(new_failures[:5])}{' and more' if len(new_failures) > 5 else ''} "
+                                   "didn't build)" if new_failures else ""))
                 else:
                     if checks:  # what the project shows (check_rom)
                         manifest = json.loads((fp.root / ".decomp.wtf.json").read_text(encoding="utf-8"))
@@ -1977,7 +2051,7 @@ class ForkEngine:
                     if added := paths + sorted(untracked() - there):  # (none: `git commit --` takes what's staged)
                         self._commit_paths(proj, fp, added, f"Analyse the game again: {said}\n\nBy decompdecomp.")
         if kept:
-            self.sync(slug, log=log)
+            self.sync(slug, log=log, rep=measured, broken=broken)
         with self.net.store.tx() as db:
             self.net._event(db, proj["id"], None, "analysis", said)
         log(said)
@@ -3590,10 +3664,12 @@ class ForkEngine:
 
     def _split_source(self, agent: Agent | None, slug: str, console, path: str, at: str, new_name: str) -> str:
         """split_file for a console that divides source files in its config (Console.split_source: DS's delinks.txt):
-        the function `at` and those after it in the file go to a new one, with their C and the file's compiler. Kept
-        only if the game still builds as it did (byte for byte, where the console checks) and every match holds. On a
-        DS game agents found a function built by another CodeWarrior version than its file's other functions: in a
-        file of its own, it can have its own (try_compiler)."""
+        the function `at` and those after it in the file go to a new one, with their C and the file's compiler and
+        flags (PC's /Oy-, as the functions moved keep a frame or not, or as a matched one among them needs). Kept
+        only if the game still builds as it did (byte for byte, where the console checks) and
+        every match holds; otherwise every config file the console changed (its `saved`) is put back. On a DS game
+        agents found a function built by another CodeWarrior version than its file's other functions: in a file of its
+        own, it can have its own (try_compiler)."""
         proj, fp, cfg = self.get(slug)
         version = (fp.manifest or {}).get("version") or cfg.get("version")
         rel = path.strip().lstrip("./")
@@ -3642,7 +3718,7 @@ class ForkEngine:
             before = (fp.manifest or {}).get("rebuild") or {}
             saved = {old_path: text}
             try:
-                saved.update(console.split_source(fp, version, rel, sym, new))
+                saved.update(console.split_source(fp, version, rel, sym, new, keep=protected))
                 new_path.write_text(new_text, encoding="utf-8")
                 old_path.write_text(rest, encoding="utf-8")
                 for cmd in fp.setup_commands(version):
@@ -3677,9 +3753,15 @@ class ForkEngine:
         self.sync(slug, log=lambda *_: None)
         with self.net.store.tx() as db:
             self.net._event(db, proj["id"], agent.id if agent else None, "split", f"{rel} → {new}")
+        flags = {s: console.file_flags(fp, s) for s in (rel, new)}
+        differ = ""
+        if flags[rel] is not None and flags[rel] != flags[new]:  # (PC: /Oy- as the functions moved keep a frame)
+            theirs, its = " ".join(flags[new] or []) or "no flags of its own", " ".join(flags[rel]) or "none"
+            differ = (f" It builds with {theirs} where {rel} has {its}: the functions moved keep an ebp frame or not "
+                      "(search_flags tries others).")
         return (f"✅ {rel} is divided: {new} now holds {fn['name']} and what follows it ({moved} function "
                 "definitions moved with them), with the file's compiler (try_compiler switches the new file's); the "
-                "game still builds as it did and every match still matches.")
+                "game still builds as it did and every match still matches." + differ)
 
     def set_file_language(self, agent: Agent | None, slug: str, path: str, language: str) -> str:
         """A source file built as C (its name .c) or as C++ (.cpp), where decompdecomp made the project's files
@@ -4271,7 +4353,8 @@ class ForkEngine:
             return f"No look-alikes found for {fn['name']} {note}."
         lines = [f"Functions that look like {fn['name']} {note}:"]
         for r, sim in hits:
-            lines.append(f"- {r['name']}  {sim * 100:.0f}% similar  {state_text(r)}  ({r['unit']}, {r['n_insns']} insns)")
+            lines.append(f"- {r['name']}  {sim * 100:.0f}% similar  {state_text(r)}  "
+                         f"({r['unit']}, {r['n_insns']} insns)")
         best = next((r for r, _ in hits if r["status"] == "matched"), None)
         if best is not None:
             src = self._current_source(fp, best)
@@ -7150,7 +7233,7 @@ class ForkEngine:
                 **consoles.get(cfg.get("platform")).project_facts(),
                 "repo_url": cfg.get("repo_url"), "fork_kind": cfg.get("fork_kind"), "version": cfg.get("version"),
                 "origin": cfg.get("origin"), "compiler_name": cfg.get("compiler"), "versions": [],
-                "ready": bool(cfg.get("ready")), "needs": None,
+                "compiler_label": self._compiler_label(cfg, {}), "ready": bool(cfg.get("ready")), "needs": None,
                 "rom": {"game_code": cfg.get("version") or "", "region": consoles.name(cfg.get("platform")),
                         "title": proj["name"]},
                 "compiler": {"toolchain": "project", "name": "Project's own build", "flags": [], "installed": True,
@@ -7168,21 +7251,20 @@ class ForkEngine:
             self._preflight_once(slug)
         m = cfg.get("measures") or {}
         need = fp.needs(cfg.get("version")) if not cfg.get("ready") else None
+        facts = self._compiler_facts(fp, cfg) if cfg.get("ready") else {}
         return {
             "slug": slug, "title": proj["name"], "description": proj["description"], "kind": "fork",
             **consoles.get(cfg.get("platform")).project_facts(),
             "repo_url": cfg.get("repo_url"), "fork_kind": cfg.get("fork_kind"), "version": cfg.get("version"),
-            "origin": cfg.get("origin"),
-            # what the header shows: its console's name for it ("Visual C++ 8.0 SP1"; the page put "CodeWarrior" before
-            # every id that wasn't a DS one, "CodeWarrior MSVC/8.0SP1" on a PC project)
-            "compiler_name": consoles.compiler_name(cfg["compiler"]) if cfg.get("compiler") else None,
+            "origin": cfg.get("origin"), "compiler_name": cfg.get("compiler"),
+            "compiler_label": self._compiler_label(cfg, facts),
             "versions": fp.versions(), "ready": bool(cfg.get("ready")), "needs": need,
             "rom": {"game_code": cfg.get("version") or "", "region": consoles.name(cfg.get("platform")),
                     "title": proj["name"]},
             "compiler": {"toolchain": "project", "name": "Project's own build", "flags": [], "installed": True,
                          "proprietary": False, "supported": True},
             "compilers": [],
-            **(self._compiler_facts(fp, cfg) if cfg.get("ready") else {}),
+            **facts,
             "functions": agg["total"] or 0, "matched": agg["matched"] or 0, "bytes": agg["bytes"] or 0,
             "matched_bytes": agg["matched_bytes"] or 0, "set_aside": agg["set_aside"] or 0,
             "set_aside_bytes": agg["set_aside_bytes"] or 0, "attempts": agg["attempts"] or 0,
@@ -7197,6 +7279,17 @@ class ForkEngine:
             # why it doesn't build on this computer (preflight; checked once a run when its page first opens)
             "build_problem": cfg.get("build_problem") if cfg.get("ready") else None,
         }
+
+    @staticmethod
+    def _compiler_label(cfg: dict, facts: dict) -> str:
+        """The compiler the project header names, by its console's name for it ("Visual C++ 14.16 (2017)",
+        "CodeWarrior GC/1.3.2"): the one the project builds with now, as Settings names it (_compiler_facts, which
+        follows a compiler changed in Settings), else the one it was started with; "" when it has none.
+        (`compiler_name` is that one's id: the header once put "CodeWarrior" before any id, from when every project
+        started from scratch was a GameCube, Wii or DS one, and a PC game's read "CodeWarrior MSVC/14.16".)"""
+        if facts:
+            return facts["compiler"]["name"]
+        return consoles.compiler_name(cfg["compiler"]) if cfg.get("compiler") else ""
 
     def _scope_facts(self, proj, fp: ForkProject, cfg: dict) -> dict:
         """What the project covers, for its page and Settings: `scope`, `left_out` (functions its progress leaves

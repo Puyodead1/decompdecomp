@@ -12,7 +12,7 @@ from decompnet.app import agents
 from decompnet.app.agents import OUTPUT_RECOVERY, Manager
 from decompnet.app.engine import RomNetwork
 
-from .test_agents import URL, Quick, _FakeClaude, _game, _no_agent_settings
+from .test_agents import URL, Quick, _anthropic_api, _game, _no_agent_settings
 
 
 def test_a_cli_cut_off_at_its_output_limit_says_so(tmp_path, monkeypatch):
@@ -77,7 +77,8 @@ def test_an_anthropic_reply_cut_off_at_max_tokens_isnt_run(tmp_path, monkeypatch
     manager, s, agent, called = _api_session(tmp_path, monkeypatch, {
         "provider": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-opus-5-5", "api_key": "k"})
     reply = {"content": [{"type": "tool_use", "id": "toolu_1", "name": "compile_and_diff", "input": {}}],
-             "stop_reason": "max_tokens", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1}}
-    monkeypatch.setattr(api, "anthropic_client", lambda options: _FakeClaude([reply]))
+             "stop_reason": "max_tokens", "model": "claude-opus-5-5", "id": "msg_1",
+             "usage": {"input_tokens": 1, "output_tokens": 1}}
+    _anthropic_api(monkeypatch, [reply])
     assert api.API.run(manager, s, agent) is False
     assert s.output_limited and not called

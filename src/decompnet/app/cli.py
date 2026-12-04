@@ -1,9 +1,12 @@
 """`decomp`: open decompdecomp in its window (starting the app, or bringing the running one's window to the front).
 
-That's the one way to run it. The other commands act on the app: `decomp stop`, `decomp update`, `decomp setup` (the
-free compilers and tools), `decomp shortcut` (the apps menu entry), `decomp import` (a game made a project by the
-running app) and `decomp agents` (its helpers: list, start, restart). A development copy (run from a git checkout) is
-a separate app with its own home, port and wine prefix, and never touches the installed one (edition.py).
+That's the one way to run it on a desktop. The other commands act on the app: `decomp stop`, `decomp update`,
+`decomp setup` (the free compilers and tools), `decomp shortcut` (the apps menu entry), `decomp import` (a game made a
+project by the running app) and `decomp agents` (its helpers: list, start, restart). `decomp serve` is the app itself
+with no window, for a machine without a desktop (a server): everything runs, its screens show in the terminal when
+there is one (tui/), and the GUI is paired to a browser, through an SSH tunnel by the one-time link it shows
+(sessions.py) or through Tailscale by `decomp pair` (browsers.py). A development copy (run from a git checkout) is a
+separate app with its own home, port and wine prefix, and never touches the installed one (edition.py).
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 from .. import hostenv
-from . import edition, tray, window
+from . import edition, sessions, tray, window
 
 PORTS_TO_TRY = 50
 OLD_COOKIE = "decomp_live"  # 1.0.2 and older took the secret in this cookie
@@ -31,7 +34,9 @@ HEALTH_TIMEOUT_SECONDS = 1.5
 QUIT_WAIT_SECONDS = 10
 QUIT_POLL_SECONDS = 0.1
 KILL_WAIT_SECONDS = 5  # after SIGKILL, how long the app's port may take to close
-CLOSING_SECONDS = 5  # once the app is quitting, how long the web server waits for open connections (MCP streams)
+# once the app is quitting (a signal's stop too), how long the web server waits for open connections (MCP streams)
+# and requests still running, then ends them
+CLOSING_SECONDS = SHUTDOWN_GRACE_SECONDS = 5
 READY_WAIT_SECONDS = 20
 READY_POLL_SECONDS = 0.2
 REQUEST_BODY_LIMIT = 80 * 1024 * 1024  # a game file sent by the GUI's import
@@ -221,7 +226,7 @@ def _open_when_ready(port: int) -> None:
     threading.Thread(target=wait, daemon=True, name="open-window").start()
 
 
-def run(args) -> int:
+def run(args, serve: bool = False) -> int:
     from . import cleanup
     from .engine import RomNetwork
     from .server import build
@@ -243,14 +248,36 @@ def run(args) -> int:
     state_file = internal / "server.json"
     restarted = _restart_state()
     prev = None if restarted else replace_older(state_file)
+    if prev and serve:  # one app per home: `decomp serve` again shows a fresh link to the running one
+        try:
+            code, why = _call(prev, "/api/pair", {}).get("code"), "it gave no code"
+        except urllib.error.HTTPError as e:  # (404: the app with its own window, which has no sessions)
+            code, why = None, "window" if e.code == 404 else f"it answered {e.code} {e.reason}"
+        except (OSError, ValueError) as e:
+            code, why = None, f"it didn't answer ({e})"
+        if code:
+            print(f"{edition.NAME} is already running; a fresh one-time link for the browser:\n"
+                  f"  {link(prev['port'], code)}")
+            return 0
+        if why == "window":
+            print(f"{edition.NAME} is already running with a window of its own: it doesn't pair browsers "
+                  "(stop it with `decomp stop` to serve instead)")
+            return 0
+        print(f"{edition.NAME} is already running, but it couldn't make a link: {why}", file=sys.stderr)
+        return 1
     if prev:
         try:
-            shown = _call(prev, "/api/window", {}).get("window")
+            shown = _call(prev, "/api/window", {})
         except (OSError, ValueError):
-            shown = False
-        print(f"{edition.NAME} is already running" + ("" if shown else ": its window couldn't open (see above)"))
+            shown = {}
+        if shown.get("serve"):  # `decomp serve` runs it, with no window to open
+            print(f"{edition.NAME} is already running with no window (`decomp serve`): run `decomp serve` again for "
+                  "a link that pairs a browser")
+        else:
+            print(f"{edition.NAME} is already running"
+                  + ("" if shown.get("window") else ": its window couldn't open (see above)"))
         return 0
-    if window.wanted() and (why := window.missing()):
+    if not serve and window.wanted() and (why := window.missing()):
         log.error("no window: %s", why)
         print(why, file=sys.stderr)
         window.tell_desktop(f"{edition.NAME} can't open its window", why)
@@ -269,8 +296,17 @@ def run(args) -> int:
     if alone:
         cleanup.stale_uploads(internal)
     net = RomNetwork(internal / "decomp.db", home)
-    mcp, manager, security, quit_app = build(net, internal, port, secret)
+    pair = sessions.Sessions() if serve else None
+    from . import tui  # (no Textual yet: tui/__init__.py imports it only when there's a terminal to show it in)
+
+    # under `decomp serve`, whatever ends the process (Quit in the browser, `decomp stop`, an update's restart) first
+    # gives the terminal back from the TUI, or the shell it ran in is left unusable
+    mcp, manager, security, quit_app = build(net, internal, port, secret, pair=pair,
+                                             on_exit=tui.release if serve else None,
+                                             on_stay=tui.stay if serve else None)
     app = mcp.streamable_http_app(transport_security=security, max_request_body_size=REQUEST_BODY_LIMIT, host="127.0.0.1")
+    if serve:
+        return _serve(app, sock, port, secret, home, pair, restarted, quit_app)
     # with a tray icon, helpers kept working without the window have a way back to it
     window.IN_TRAY = False  # (until the icon shows: on its own thread, so the server and window don't wait for it)
     tray.start_in_background(window.open_app, quit_app, lambda shown: setattr(window, "IN_TRAY", shown))
@@ -297,12 +333,91 @@ def serve_app(app, sock: socket.socket, quit_app=None) -> None:
 
     config = server_config(app)
     hostenv.run_server(quitting_server(config, quit_app) if quit_app else uvicorn.Server(config), sockets=[sock])
+def _wait_for_a_signal() -> None:
+    """For ever, a second at a time. Python runs a signal's handler on the main thread between waits; on Windows, a
+    wait with no end (threading.Event().wait()) runs none, so Ctrl-C and Ctrl-Break would never stop the app."""
+    while True:
+        time.sleep(1)
+
+
+def _serve(app, sock, port: int, secret: str, home: Path, pair, restarted, quit_app, wait=None) -> int:
+    """`decomp serve` from here: the server in a background thread, the TUI in this terminal (tui/__init__.py).
+
+    In the TUI, `q` (or Ctrl-C) and its "stop everything?" stop the app. When the TUI ends any other way (a bug in
+    it), or this isn't a terminal at all (a service, a pipe), the app keeps serving: it prints the address and a
+    browser link and waits for Ctrl-C. A signal from outside — `kill` (SIGTERM), the terminal going away (SIGHUP), an
+    interrupt, Windows' Ctrl-Break (SIGBREAK) — stops it gracefully, as Quit does: helpers stopped, progress saved,
+    the terminal given back."""
+    import logging
+    import signal
+
+    import uvicorn
+
+    from . import tui
+
+    log = logging.getLogger("decompdecomp")  # (support.file_log set it up in run)
+    stopping = threading.Lock()
+
+    def stop_on(signum, frame) -> None:
+        if stopping.acquire(blocking=False):  # (once: a second signal while it stops changes nothing)
+            log.info("%s: stopping", signal.Signals(signum).name)
+            threading.Thread(target=quit_app, name="stop", daemon=True).start()  # not here: the TUI's loop is
+
+    for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop_on)
+    server = uvicorn.Server(server_config(app))
+
+    def serving() -> None:
+        """The server's thread. If it ends (a failed start or lifespan, a crash), the app ends, as it did when the
+        server ran on the main thread: otherwise the TUI would poll a dead server, or the printed link lead nowhere."""
+        try:
+            server.run(sockets=[sock])
+        except BaseException:
+            log.exception("the server stopped")
+        else:
+            log.error("the server stopped")
+        if stopping.acquire(blocking=False):
+            print("the server stopped (see the log): decompdecomp stops", file=sys.stderr, flush=True)
+            quit_app()
+
+    threading.Thread(target=serving, daemon=True, name="server").start()
+    try:
+        try:
+            ended = tui.run(port, secret, pair.new_code, name=edition.NAME, home=hostenv.shown_path(home))
+        except Exception:  # the TUI couldn't start: the browser can still reach the app, so it keeps serving
+            log.exception("the TUI couldn't start")
+            ended = "it couldn't start"
+        if ended == "stop":
+            return 0  # (the finally below: decompdecomp and its agents stop, as the TUI asked first)
+        if ended is not None:
+            log.error("the TUI ended (%s); decompdecomp keeps serving the browser", ended)
+            print(f"the TUI ended ({ended}: see the log); decompdecomp keeps running", flush=True)
+        print(f"{edition.NAME} {__import__('decompnet').__version__}\nyour projects: {hostenv.shown_path(home)}"
+              + f"\nserving the GUI to a browser through an SSH tunnel (ssh -L {port}:127.0.0.1:{port});"
+              + f" open this link there, once, within {sessions.CODE_SECONDS // 60} minutes:\n  {link(port, pair.new_code())}"
+              + "\n(`decomp serve` again, in another shell, shows a fresh one)"
+              + ("\nupdated and restarted" if restarted else "\nstop with Ctrl-C"), flush=True)
+        (wait or _wait_for_a_signal)()  # the server's thread serves; a signal ends the process (stop_on)
+    except Exception:
+        log.exception("the server stopped")
+        traceback.print_exc()
+    finally:
+        if stopping.acquire(blocking=False):
+            quit_app()
+        else:  # a signal's stop, or the server's end, is ending the process already: wait for it, not a second stop
+            (wait or _wait_for_a_signal)()
+    return 0
 
 
 def server_config(app):
     """The web server's settings. Its own logging setup gives its loggers a terminal of their own, so an error
     inside it ("Exception in ASGI application") never reached the app's log: none of its own setup, then, and
-    its messages go where every other one goes (support.file_log). No line per request: the page asks every second."""
+    its messages go where every other one goes (support.file_log). No line per request: the page asks every second.
+    When the server is stopped (Ctrl-C or `kill` to the app with a window, which uvicorn takes itself), the requests
+    still running may finish, but only for SHUTDOWN_GRACE_SECONDS: a helper's open MCP stream, or a request that
+    hangs, would otherwise keep the app up for good. `decomp stop`, and a signal to `decomp serve` (_serve), don't wait
+    at all: quit_app ends the process."""
     import logging
 
     import uvicorn
@@ -428,13 +543,6 @@ def stop(args) -> int:
         return 0
     print(f"{edition.NAME} didn't stop: end it with `kill -9 {hung['pid']}`", file=sys.stderr)
     return 1
-
-
-def serve(args) -> int:
-    """The app with no window and no tray icon: on a server, used from paired browsers (`decomp pair`)."""
-    os.environ["DECOMP_WINDOW"] = "0"
-    os.environ["DECOMP_TRAY"] = "0"
-    return run(args)
 
 
 def pair(args) -> int:
@@ -608,6 +716,22 @@ def shortcut(args) -> int:
     return 0
 
 
+def link(port: int, code: str) -> str:
+    """`decomp serve`'s one-time link, as it's opened through the tunnel."""
+    return f"http://127.0.0.1:{port}/pair?code={code}"
+
+
+def serve(args) -> int:
+    """`decomp serve`: the app itself with no window and no tray icon, for a machine without a desktop (the server,
+    the agents, the autopilot). Run it inside `screen` or `tmux` to keep it after logging out; the GUI reaches a
+    browser through an SSH tunnel, paired by the one-time link it prints (sessions.py), or through Tailscale, paired
+    by `decomp pair` (browsers.py). No window or tray icon either in what it starts or in the version an update
+    restarts it into (the environment carries over)."""
+    os.environ["DECOMP_WINDOW"] = "0"
+    os.environ["DECOMP_TRAY"] = "0"
+    return run(args, serve=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="decomp", description="decompdecomp: AI agents decompile the games you own, byte for byte")
     ap.add_argument("--port", type=int, default=edition.FIRST_PORT, help=argparse.SUPPRESS)
@@ -617,7 +741,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("setup", help="install the compilers and tools this computer needs")
     sub.add_parser("stop", help="quit the running app (and every helper it started)")
     sub.add_parser("shortcut", help="add decompdecomp to your apps menu")
-    sub.add_parser("serve", help="run without a window, for browsers on other computers (see `decomp pair`)")
+    sub.add_parser("serve", help="run without a window, on a server: the GUI in a browser through an SSH tunnel "
+                                   "(or Tailscale: see `decomp pair`)")
     sub.add_parser("pair", help="a one-time link that lets a browser on another computer in (through Tailscale)")
     im = sub.add_parser("import", help="make a project of a game you own (the running app imports it)")
     im.add_argument("path", help="the game: a ROM, a disc image, or a PC game's folder")

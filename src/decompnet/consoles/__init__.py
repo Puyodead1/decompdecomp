@@ -625,12 +625,12 @@ class Console:
         Returns each config file changed, with what it held before (to take it back)."""
         raise RomError(f"{self.name} projects name their source files in their own way")
 
-    def split_source(self, fp, version: str, source: str, at: str, new: str) -> dict:
+    def split_source(self, fp, version: str, source: str, at: str, new: str, keep: set[str] = frozenset()) -> dict:
         """Divide `source` (relative to the project) at function `at` (its symbol) in the project's config: its code
-        from there on becomes `new`'s, which builds with the compiler `source` has. Returns each config file changed,
-        with what it held before (to take it back)."""
+        from there on becomes `new`'s, which builds with the compiler `source` has (and its flags, where the console
+        keeps them per file: `keep`, the matched functions, may decide them). Returns each config file changed, with
+        what it held before (to take it back)."""
         raise RomError(f"{self.name} projects divide their source files in their own way")
-
 
     def join_sources(self, fp, version: str, first: str, second: str, flags: list[str] | None = None) -> dict:
         """PROJECT mode, a console whose source files are units of its config (`splits_sources`): `second`, the file

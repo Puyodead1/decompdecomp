@@ -3,7 +3,9 @@
 It listens on 127.0.0.1 only. The GUI answers only the app's own window, whose user agent carries the per-launch
 secret (window.py), and browsers paired with it (browsers.py: another computer, through `tailscale serve`); managed and manual
 agents need their own project-scoped bearer token, and their endpoint answers only 127.0.0.1. Host headers are checked on every
-request, so web pages can't reach it through DNS rebinding.
+request, so web pages can't reach it through DNS rebinding. `decomp serve` pairs browsers its own way too (sessions.py: a
+one-time link it shows, for a browser through an SSH tunnel), passing its sessions to build(): those may come through
+the tunnel's own port, but still only as 127.0.0.1 or localhost.
 
 build() sets up what the routes share (the engine, helper agents, jobs, settings, the request checks) and hands it to
 the modules in routes/, one per part of the app; what they share beyond that is in support.py.
@@ -15,6 +17,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import anyio
@@ -26,7 +29,7 @@ from starlette.responses import JSONResponse, Response
 from .. import agents as kinds
 from .. import hostenv, wine
 from ..network import NetworkError
-from . import agents, browsers, collab, edition, routes, saves, tools, updates, window
+from . import agents, browsers, collab, edition, routes, saves, sessions, tools, updates, window
 from .engine import RomNetwork
 from .routes import browsers as browser_routes
 from .routes import forks, life, pages, projects, rooms, setup, state
@@ -53,7 +56,11 @@ def exit_after(seconds: float) -> None:
     threading.Thread(target=watch, daemon=True, name="quit-deadline").start()
 
 
-def build(net: RomNetwork, home: Path, port: int, secret: str):
+def build(net: RomNetwork, home: Path, port: int, secret: str, pair: sessions.Sessions | None = None,
+          on_exit: Callable[[], None] | None = None, on_stay: Callable[[], None] | None = None):
+    """`pair`: `decomp serve`'s browser sessions. The app with its own window passes nothing, and never accepts one.
+    `on_exit`: run first when the process is about to end or restart (`decomp serve` gives its terminal back);
+    `on_stay`: run when an update's restart failed after that, and the process goes on."""
     mcp_url = f"http://127.0.0.1:{port}/mcp"
     build_id = (updates.installed().get("commit") or "")[:12]  # a branch install: the commit it came from
     manager = agents.Manager(net, home, mcp_url)
@@ -92,6 +99,8 @@ def build(net: RomNetwork, home: Path, port: int, secret: str):
         one) waits for the first, which ends the process: returning would let the main thread end it half-saved."""
         quitting.acquire()
         exit_after(QUIT_DEADLINE_SECONDS)
+        if on_exit is not None:  # (`decomp serve` gives its terminal back from the TUI first)
+            on_exit()
         window.close_app()
         manager.shutdown()
         flush_progress()
@@ -246,15 +255,17 @@ def build(net: RomNetwork, home: Path, port: int, secret: str):
     paired = browsers.Browsers(home / "browsers.json")
 
     def host_ok(request: Request) -> bool:
-        """This computer by its local name, or by its tailnet name (a paired browser, through `tailscale serve`)."""
+        """This computer by its local name, or by its tailnet name (a paired browser, through `tailscale serve`), or
+        a browser `decomp serve` paired through its SSH tunnel's own port (sessions.py checks the name itself)."""
         host = request.headers.get("host")
-        return host in allowed_hosts or browsers.remote_host(host)
+        return host in allowed_hosts or browsers.remote_host(host) or (pair is not None and pair.paired(request))
 
     def viewer(request: Request) -> str | None:
-        """Who asks: "window" (the app's own window, or `decomp` itself), "browser" (a paired one), or None."""
+        """Who asks: "window" (the app's own window, or `decomp` itself), "browser" (a paired one, either way), or
+        None."""
         if secrets.compare_digest(window.request_token(request), secret):
             return "window"
-        if paired.session(request.cookies.get(browsers.COOKIE)):
+        if paired.session(request.cookies.get(browsers.COOKIE)) or (pair is not None and pair.paired(request)):
             return "browser"
         return None
 
@@ -286,14 +297,17 @@ def build(net: RomNetwork, home: Path, port: int, secret: str):
         return JSONResponse({"error": str(e)}, status_code=code)
 
     def before_restart() -> None:  # helpers stop now and resume in the new version; the window closes with the process
+        if on_exit is not None:
+            on_exit()
         manager.shutdown()
         flush_progress()
 
     # the app's parts add their routes (routes/__init__.py says which is where); forks come after state and projects,
     # whose autopilot and with_project they use
+    updater = updates.Updater(before_restart, port, secret, serve=pair is not None, restart_failed=on_stay)
     app = routes.App(net, mcp, home, port, secret, mcp_url, build_id, manager, jobs, settings, allowed_hosts,
-                     guard, body, call, fail, updater=updates.Updater(before_restart, port, secret),
-                     busy=busy, quit_app=quit_app, browsers=paired, host_ok=host_ok, viewer=viewer)
+                     guard, body, call, fail, updater=updater, busy=busy, quit_app=quit_app, browsers=paired,
+                     host_ok=host_ok, viewer=viewer, sessions=pair)
     for part in (pages, state, projects, forks, setup, life, rooms, browser_routes):
         part.register(app)
 

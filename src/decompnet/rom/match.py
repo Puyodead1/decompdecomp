@@ -44,6 +44,10 @@ _REGION_RELOCS = frozenset({R_MIPS_32, R_MIPS_26, R_MIPS_HI16, R_MIPS_LO16, R_MI
 SHF_EXECINSTR = 0x4  # an executable section: its loads say how much of a datum they read
 _WIDTH = {0x20: 1, 0x24: 1, 0x28: 1, 0x21: 2, 0x25: 2, 0x29: 2, 0x23: 4, 0x27: 4, 0x2B: 4, 0x31: 4, 0x39: 4, 0x32: 4,
           0x3A: 4, 0x35: 8, 0x3D: 8, 0x37: 8, 0x3F: 8, 0x1E: 16, 0x1F: 16, 0x36: 16, 0x3E: 16}
+# Instructions that add a register to another: a table's address is indexed with one of these before its load
+_ADDS = {0x20, 0x21, 0x22, 0x23, 0x2C, 0x2D, 0x2E, 0x2F}  # SPECIAL's add/addu/sub/subu/dadd/daddu/dsub/dsubu
+_ADDI = {0x08, 0x09, 0x18, 0x19}  # addi/addiu/daddi/daddiu
+_LUI = 0x0F
 
 ReadFn = Callable[[int, int], "bytes | None"]
 
@@ -218,6 +222,7 @@ class _Linker:
         self.target_at = {off: (rtype, addr) for off, rtype, addr in target.relocs}
         self.data: dict[tuple[int, int], int] = {}  # every datum of its own the candidate uses -> ROM address
         self.widths: dict[tuple[int, int], int | None] = {}  # bytes the code loads from it (None: its address is used)
+        self.unnamed: set[tuple[int, int]] = set()  # data placed where only the ROM's code says it is (#335)
         self.words: list[int] = []
         self.fn_shndx = None
         # the $gp the assembler assumed (.reginfo's ri_gp_value): a $gp-relative reference to the object's own data
@@ -337,7 +342,7 @@ class _Linker:
             if want is None:
                 want = self._raw_ref(raw, k)
             if want is None or want[0] != r["type"]:
-                label =f"{named[0]}+0x{named[1]:X}" if named else f"{self.elf.get_section(shndx).name}+0x{off:X}"
+                label = f"{named[0]}+0x{named[1]:X}" if named else f"{self.elf.get_section(shndx).name}+0x{off:X}"
                 self.problem(f"your code refers to {label} where the ROM's code has no address")
                 return None
             addr = want[1]
@@ -345,12 +350,55 @@ class _Linker:
             if prev != addr:
                 self.problem(f"{self.elf.get_section(shndx).name}+0x{off:X} is used for two different ROM addresses")
                 return None
+            self.unnamed.add((shndx, off))
         self.data.setdefault((shndx, off), addr)
         if r["type"] != R_MIPS_HI16:  # the instruction that uses the address says how much of the data it reads
             width = _WIDTH.get(self.words[r["off"] // 4] >> 26) if r["off"] // 4 < len(self.words) else None
+            if width is not None and (r["type"] == R_MIPS_LO16 and self._indexed(raw, k)
+                                      or r["type"] == R_MIPS_GPREL16 and self._gp_indexed(r)):
+                width = None  # #335: the load reads whichever entry an index picks, not the datum's first bytes
             prev_width = self.widths.get((shndx, off), 0)
             self.widths[(shndx, off)] = None if width is None or prev_width is None else max(prev_width, width)
         return addr
+
+    def _indexed(self, raw: list[dict], k: int) -> bool:
+        """Whether the code adds an index to the datum's address before the load this relocation completes (#335).
+
+        A switch's jump table is loaded as `lui $at,%hi(tbl); addu $at,$at,$idx; lw $t,%lo(tbl)($at)`: the `lw`
+        reads four bytes, but which four depends on a register that only exists at run time, so its width says
+        nothing about how much of the table must match. A plain `lui $at,%hi(x); lw $t,%lo(x)($at)` loads `x`
+        itself, at the fixed address the `lui` names, and its width stands. (An `addiu` that forms the address
+        carries the `%lo` itself and has no width at all: `_WIDTH` knows only loads and stores.) Anything the pair
+        doesn't explain (no `lui` of its own, a base that isn't that `lui`'s register) is treated as computed,
+        which compares more.
+        """
+        r = raw[k]
+        if r["off"] // 4 >= len(self.words):
+            return True
+        hi = next((x for x in reversed(raw[:k]) if x["type"] == R_MIPS_HI16 and x["symidx"] == r["symidx"]), None)
+        word = self.words[r["off"] // 4]
+        if hi is None or hi["off"] // 4 >= len(self.words):
+            return True
+        lui = self.words[hi["off"] // 4]
+        base = (word >> 21) & 0x1F  # a load's or store's base register
+        if lui >> 26 != _LUI or (lui >> 16) & 0x1F != base:
+            return True
+        return any(self._adds(self.words[i], base) for i in range(hi["off"] // 4 + 1, r["off"] // 4))
+
+    def _gp_indexed(self, r: dict) -> bool:
+        """Whether a `$gp`-relative load reads an indexed entry (#335): a small table in .sdata is loaded as
+        `addu $at,$idx,$gp; lb $t,%gp_rel(tbl)($at)`, from a base that isn't `$gp` itself. `lw $t,%gp_rel(x)($gp)`
+        loads `x` at its fixed address, and its width stands."""
+        if r["off"] // 4 >= len(self.words):
+            return True
+        return (self.words[r["off"] // 4] >> 21) & 0x1F != 28
+
+    @staticmethod
+    def _adds(word: int, reg: int) -> bool:
+        """Whether this instruction adds a register to `reg` (`addu $reg,$reg,$idx`, `addiu $reg,$reg,4`)."""
+        if word >> 26 == 0:  # SPECIAL
+            return (word >> 11) & 0x1F == reg and (word & 0x3F) in _ADDS
+        return word >> 26 in _ADDI and (word >> 16) & 0x1F == reg
 
     # ------------------------------------------------------------------ the candidate's own data
 
@@ -373,6 +421,11 @@ class _Linker:
         mate, after = (R_MIPS_LO16, True) if r["type"] == R_MIPS_HI16 else (R_MIPS_HI16, False)
         return not any(q["symidx"] == r["symidx"] and q["symtab"] is r["symtab"] and q["type"] == mate
                        and (q["off"] > r["off"] if after else q["off"] < r["off"]) for q in raw)
+
+    def _anonymous(self, shndx: int, off: int) -> bool:
+        """Whether no symbol of the object names the datum at `off` (a switch's `.L` table, a string literal)."""
+        return not any(s["st_shndx"] == shndx and s["st_value"] == off
+                       and s["st_info"]["type"] not in ("STT_SECTION", "STT_FILE") for s in self.symtab.iter_symbols())
 
     def extent(self, shndx: int, off: int) -> int:
         """Length of the datum at `off`: up to the next symbol or the next place this candidate uses (period
@@ -467,6 +520,23 @@ class _Linker:
         return significant(mine, addr, width, lambda lo: min(
             [a for a in (self.symbols.next_after(lo - 1), *starts) if a is not None and a >= lo], default=None))
 
+    def _address_run(self, raw: list[dict], length: int) -> int:
+        """How many bytes from the datum's start are addresses, one after another (a jump table, a table of
+        pointers): all of them must match, not just the first (#335).
+
+        Every entry of such a table gets an R_MIPS_32 relocation (it points at code, or at more data), and the
+        load that reads it is `lw $t,%lo(tbl)($at)` after an index was added to `$at`: the width says four bytes,
+        but any entry can be the one that runs. Comparing only the first entry let a candidate whose table sends
+        a case to the wrong body match, because the bodies stay in source order and only the table's words move.
+        The run also says where a table with no symbol of its own ends (a switch's `.L` table has none): at its
+        last entry, not at whatever the object keeps after it (verify_data).
+        """
+        at = {r["off"] for r in raw if r["type"] == R_MIPS_32}  # (`raw`: the datum's own, from its start)
+        run = 0
+        while run + 4 <= length and run in at:
+            run += 4
+        return run
+
     def verify_data(self, shndx: int, off: int, addr: int) -> None:
         """Data the candidate defines must be identical to the ROM data it stands for."""
         sec = self.elf.get_section(shndx)
@@ -504,10 +574,26 @@ class _Linker:
                 return
             word = int.from_bytes(mine[at:at + 4], self.target.order)
             mine[at:at + 4] = _patch(word, rtype, dest & 0xFFFFFFFF, self.target.gp).to_bytes(4, self.target.order)
+        run = self._address_run(raw, length)
+        if run and self._anonymous(shndx, off):
+            # a switch's table has no symbol, so its extent runs on to the next thing the object names: it ends
+            # at its last address, and what the object keeps after it isn't placed here (a named table keeps its
+            # extent, NULL entries and all; never fewer bytes than a load of it reads)
+            del mine[max(run, self.widths.get((shndx, off)) or 0):]
+        if run:
+            width = None
         n = self.significant(bytes(mine), addr, width)
         rom = self.read(addr, n)
         if rom is None:
-            return  # the ROM has no bytes there (e.g. .bss in the ROM): nothing to compare
+            # #335: a table of addresses the candidate's code indexes, reached only through an address in the ROM's
+            # code where the ROM stores nothing, was skipped unverified: a wrong entry could match that way (a
+            # switch's jump table is never .bss). Other data with no ROM bytes is still skipped, as before: a value,
+            # or a pointer, the game keeps in .bss (an initialized static the candidate wrote for it).
+            indexed = self.widths.get((shndx, off), 0) is None
+            if run >= 8 and indexed and (shndx, off) in self.unnamed:
+                self.problem(f"the ROM has no bytes at {self.symbols.label(addr)} for your data: the ROM's code "
+                             f"points there, but nothing is stored there to compare it with")
+            return
         if bytes(mine[:n]) != rom:
             where = self.symbols.label(addr)
             self.problem(f"your data for {where} differs from the ROM: yours {bytes(mine[:min(n, 24)]).hex(' ')}"

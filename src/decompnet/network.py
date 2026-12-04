@@ -66,7 +66,7 @@ STALL_LOOKBACK = 16  # compiles stall_note reads back without a claim (more when
 # best doesn't count, so a big function that keeps getting better is never cut off (STALL_BUDGET stops growing at 256
 # instructions, and a flat count gave a 2000-instruction function as few compiles as a 300-instruction one). A tie
 # at the best with a new diff does count here, so a near-match's widened budget still ends. Past it, compile_and_diff
-# refuses and release_function goes through. decompdecomp's own workers (MACHINE_AGENTS) are not limited.
+# refuses and release_function goes through. Who it doesn't hold: LIMIT_EXEMPT (decompdecomp's own workers, "you").
 COMPILE_LIMIT = 2
 # The game's own code (an SQL condition on `functions`): not what the project sets aside as library code, middleware
 # or the C runtime (config/<version>/set_aside.json, objdiff.game_measures; while its scope is the game's own code).
@@ -109,6 +109,11 @@ SELF_RELEASE_WINDOW = RELEASE_COOLDOWN
 MACHINE_AGENTS = ("autopilot", "permuter", "deep-permuter")  # decompdecomp's own workers: their claims never mean "given up on"
 # ("deep-permuter": the Deep permuter's, #244, before it and Deep search became one (app/deep.py, which takes no
 # claim at all); kept so its records still read as the app's own)
+# Who the claim's compile limit (COMPILE_LIMIT) doesn't hold: decompdecomp's own workers, and "you", the person trying
+# a function by hand in the GUI (its Try button claims the function too). The limit stops an agent spending a plan's
+# tokens (n-delic/decompdecomp#286); a person isn't, and the GUI showed its refusal as a bare "It didn't compile:"
+# telling them to call a tool they don't have.
+LIMIT_EXEMPT = ("you", *MACHINE_AGENTS)
 MACHINE_AGENT_IDS = f"SELECT id FROM agents WHERE name IN ({', '.join('?' * len(MACHINE_AGENTS))})"
 # "No C makes this" (release_function's not_c): on a DS game five to seven agents in turn took each piece of another
 # function, found it couldn't be C and gave it back, saying so in a note that changed nothing. Once this many agents,
@@ -519,23 +524,6 @@ def stall_budget_text() -> str:
             "better score (in a row or not), then compile_and_diff stops and release_function goes through")
 
 
-def no_best_text(compiles: int) -> str:
-    """An open function with no best score, as agents read it (find_similar, the brief): "not started" only when
-    nobody compiled it. A compile that doesn't build gives no score, so a function with 12 failed compiles read "not
-    started" (n-delic/decompdecomp#286). Not "none built": a fork's compile that built and scored but broke a matched
-    neighbour is undone without becoming the best."""
-    return f"{compiles} compile{'' if compiles == 1 else 's'}, no best yet" if compiles else "not started"
-
-
-def state_text(r) -> str:
-    """A function's state in a word or so, for find_similar's list: matched, best score, set aside, or no_best_text."""
-    if r["status"] == "matched":
-        return "matched"
-    if r["status"] == "asm":
-        return "set aside"
-    return f"best {r['best_score']}" if r["best_score"] is not None else no_best_text(r["attempts"] or 0)
-
-
 def tried_brief(fn) -> list[str]:
     """The brief's line for an open function compiled before with no best score: the best-attempt section says how
     many compiles it had only when there is a best, so a function whose 12 compiles all failed to build said nothing
@@ -736,6 +724,24 @@ def stall_line(since: int, after: int) -> str:
     """Where an agent stands against a function's move-on number, as every compile result and the release push-back
     word it (one wording, so the two can't seem to disagree)."""
     return f"no better in {since}/{after} compiles (move on at {after})"
+
+
+def no_best_text(compiles: int) -> str:
+    """An open function with no best score, as agents read it (find_similar, the brief): "not started" only when
+    nobody compiled it. The GUI's noBest (static/js/base.js) says the same. A compile that doesn't build gives no
+    score, so a function with 12 failed compiles read "not started" (#286). Not "none built": a fork's compile that
+    built and scored but broke a matched neighbour is undone without becoming the best."""
+    return f"{compiles} compile{'' if compiles == 1 else 's'}, no best yet" if compiles else "not started"
+
+
+def state_text(r) -> str:
+    """A function's state in one word or so, for find_similar's list: matched, best score, set aside, or
+    no_best_text."""
+    if r["status"] == "matched":
+        return "matched"
+    if r["status"] == "asm":
+        return "set aside"
+    return f"best {r['best_score']}" if r["best_score"] is not None else no_best_text(r["attempts"] or 0)
 
 
 def _ago(ts: float | None) -> str:
@@ -1941,6 +1947,7 @@ class Network:
             text = f"❌ COMPILE ERROR (context v{ctx['version']})\n{result.log.strip()}"
             self.remember_compile(key, agent, fn, text, None)
             # it counts against the move-on number and the claim's compile limit, so it says where it stands too
+            # (#286); repeat_of adds it to the remembered text the same way
             return {"text": text + self.stall_note(fn["id"], agent.id), "score": None, "matched": False}
 
         cand, verdict, problems = self._evaluate(fn, proj, result.obj)
@@ -2067,7 +2074,8 @@ class Network:
         if not st["compiles"]:
             return ""
         since, after = st["no_better"], st["after"]
-        left = compile_limit(after) - st["no_gain"] if st["claimed_at"] is not None else None
+        limited = st["claimed_at"] is not None and self._agent_name(agent_id) not in LIMIT_EXEMPT
+        left = compile_limit(after) - st["no_gain"] if limited else None
         if left is not None and left <= 0:
             return (f"\n\n⏭ Move on: that was the last compile without a better score this claim gets "
                     f"({compile_limit(after)}, {COMPILE_LIMIT} times the move-on number). release_function with notes "

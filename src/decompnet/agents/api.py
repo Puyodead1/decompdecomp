@@ -1,8 +1,8 @@
 """The API helper: decompdecomp's own agent loop for any OpenAI-compatible API (DeepSeek, OpenRouter,
-OpenAI, a local llama.cpp, Ollama or LM Studio), and for Anthropic's own Messages API (`provider` "anthropic", through
-the anthropic SDK: an API key's credits, apart from a Claude Code subscription). No program to install: the app sends
-the conversation to the model and calls the tools the model asks for directly (app/tools.py `call`), with the same
-tools the CLI agents get over MCP.
+OpenAI, a local llama.cpp, Ollama or LM Studio), and Anthropic's own Messages API (agents/api_anthropic.py translates
+the conversation at the edge, for its prompt caching, effort and thinking). No program to install: the app sends the conversation to the model's
+chat-completions endpoint and calls the tools the model asks for directly (app/tools.py `call`), with the same tools
+the CLI agents get over MCP.
 
 Its model, address and key come from an API endpoint the user saved in Agents & models (`endpoint_entry`; the
 settings keep them, app/support.py), never from its record. The conversation stays small: once the helper is done
@@ -12,14 +12,13 @@ trimmed (`fit`).
 
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 import time
 
 import httpx
 
-from . import Agent, args_brief, number
+from . import Agent, api_anthropic, args_brief, number
 
 API_PRESETS = {
     "deepseek": {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "key": True},
@@ -28,7 +27,9 @@ API_PRESETS = {
     "lmstudio": {"name": "LM Studio (local)", "base_url": "http://127.0.0.1:1234/v1", "model": "local-model", "key": False},
     "llamacpp": {"name": "llama.cpp (local)", "base_url": "http://127.0.0.1:8080/v1", "model": "local", "key": False},
     "openai": {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-5", "key": True},
-    "anthropic": {"name": "Anthropic", "base_url": "https://api.anthropic.com", "model": "claude-opus-5-5", "key": True},
+    # Anthropic's own Messages API (api_anthropic.py): its OpenAI-compatible endpoint has no prompt caching and
+    # ignores the effort setting. An address typed with /messages works too (it got a 404 as an OpenAI address).
+    "anthropic": {"name": "Anthropic", "base_url": "https://api.anthropic.com/v1", "model": "claude-opus-5-5", "key": True},
     "custom": {"name": "Custom", "base_url": "", "model": "", "key": True},
 }
 
@@ -50,6 +51,7 @@ REASONING_SHOWN = 2000  # characters of a model's reasoning the feed shows
 ERROR_SHOWN = 300  # characters of an API error the helper's record keeps
 PAYMENT_REQUIRED = 402
 TOO_MANY_REQUESTS = 429
+STOPPED = 499  # our own: the user stopped the helper while a reply was streaming
 TOO_LONG_STATUSES = (400, 413, 422, 500)  # what servers answer a request too long for the model's context
 TOO_LONG_READ = 2000  # characters of that answer read for why
 API_RETRIES, API_RETRY_WAIT = 3, 10  # a dropped request or a gateway's 5xx, asked again after 10, 20, 40 seconds
@@ -59,22 +61,6 @@ FOLDED = 2  # messages a fold leaves: one call and its result
 # A reply that ran into the model's output limit (OpenAI-compatible: "length", Anthropic: "max_tokens"): what it
 # called may be cut off mid-arguments (read as no arguments), so the manager starts a fresh session (OUTPUT_RECOVERY)
 CUT_OFF = ("length", "max_tokens")
-# Anthropic's Messages API (provider "anthropic"). A reply's tokens: well within a non-streamed request's time. Its
-# efforts (OpenAI's "minimal" is its "low"). Thinking blocks go back as they came (their reasoning carries on between
-# tool calls), and folding a finished function's work or trimming old tool output changes the history they were made
-# in: the API would refuse every request after that ("bound to a different conversation"), so it's asked to drop
-# those blocks instead (thinking-binding-controls).
-ANTHROPIC_MAX_TOKENS = 16000
-ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-ANTHROPIC_BETAS = ["thinking-binding-controls-2026-08-01"]
-# Which models take which thinking: the Claude 5 models' thinking is bound to the conversation it was made in (the
-# binding beta and `drop_block` above); older ones with adaptive thinking (4.6 on) take it plain, and refuse the beta's
-# setting; Claude 3 and 4.0-4.5 (by name or dated snapshot) have no adaptive thinking, and get no thinking settings.
-ANTHROPIC_BOUND = re.compile(r"^claude-(?:fable|mythos|(?:opus|sonnet|haiku)-5)")
-ANTHROPIC_NO_ADAPTIVE = re.compile(r"^claude-(?:3|instant)|-4(?:-[0-5])?(?:-\d{8})?$")
-# The result a tool call gets when its own never came: the API refuses a request with a call left unanswered
-ANTHROPIC_NO_RESULT = "error: no result: the session was interrupted before this call finished"
-ANTHROPIC_RETRIES = 3
 # Dollars per million tokens (input, output, cache read) of Anthropic's models, so the budget in Settings stops an
 # Anthropic key's helpers too (the API says tokens, not dollars). A cache write costs 1.25 times the input (its 5-minute
 # cache). A model missing here counts its tokens only. Prices as of 2026-10.
@@ -88,7 +74,7 @@ CACHE_WRITE_PRICE = 1.25
 class Api(Agent):
     id = "api"
     name = "API key"
-    vendor = "DeepSeek, OpenRouter, Ollama, Anthropic, any OpenAI-compatible API"
+    vendor = "DeepSeek, OpenRouter, Anthropic, Ollama, any OpenAI-compatible API"
     docs = "https://api-docs.deepseek.com"
     recommended = True  # decompdecomp runs its whole loop, and no other program's update can break it
     uses_endpoints = True
@@ -121,16 +107,19 @@ class Api(Agent):
         model = s.options.get("model") or ""
         if not base or not model:
             raise RuntimeError("set the API address and model first")
-        claude = is_anthropic(s.options)
-        headers = {"Content-Type": "application/json", **({} if claude else key_headers(s.options))}
+        native = api_anthropic.is_native(s.options)
+        if native:
+            base = api_anthropic.base_url(base)
+            headers = api_anthropic.headers(s.options.get("api_key") or "", model)
+        else:
+            headers = {"Content-Type": "application/json", **key_headers(s.options)}
         schema = api_tool_schemas(fork=bool(net.fork_slug(s.slug)), names=tools.project_tools(net, s.slug, agent))
         messages = [{"role": "system", "content": manager.app_instructions(s)},
                     {"role": "user", "content": manager.session_prompt(s)}]
         count = int(s.options.get("per_session", PER_SESSION))
         used_tool, start, done = False, len(messages), 0
-        with httpx.Client(timeout=httpx.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT)) as client, \
-                (anthropic_client(s.options) if claude else contextlib.nullcontext()) as sdk:
-            window = anthropic_window(sdk, s.options) if claude else context_window(client, base, s.options)
+        with httpx.Client(timeout=httpx.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT)) as client:
+            window = context_window(client, base, s.options, headers if native else None)
             s.push("info", f"session {s.runs}: {model} via {base} ({window // 1000}K tokens of context)")
             budget = int(window * API_CONTEXT_SHARE) - _tokens(schema)  # room for the reply and the tools' definitions
             for _step in range(int(s.options.get("max_steps", API_STEPS))):
@@ -138,16 +127,15 @@ class Api(Agent):
                     return True
                 for _attempt in range(API_TRIM_RETRIES):
                     fit(messages, budget, keep=start)
-                    if claude:
-                        r = anthropic_post(sdk, model, messages, schema, s.options.get("effort"))
-                    else:
-                        request = {"model": model, "messages": messages, "tools": schema, "tool_choice": "auto"}
-                        if s.options.get("effort"):
-                            request["reasoning_effort"] = s.options["effort"]
-                        r = _post(client, f"{base}/chat/completions", headers, request, s.stop)
+                    request = {"model": model, "messages": messages, "tools": schema, "tool_choice": "auto"}
+                    if s.options.get("effort"):
+                        request["reasoning_effort"] = s.options["effort"]
+                    r = _complete(client, base, headers, request, s.stop, native)
                     if r.status_code == 200 or not _too_long(r):
                         break
                     budget = int(budget * API_TRIM_FACTOR)  # the server counts differently, or knows better: trim more
+                if r.status_code == STOPPED and s.stop.is_set():  # (a proxy may answer 499 itself)
+                    return True
                 if r.status_code != 200:
                     if (why := no_credit(r.text)) or r.status_code == PAYMENT_REQUIRED:
                         raise Fatal(why or no_credit("payment required"))
@@ -163,33 +151,43 @@ class Api(Agent):
                     return False
                 try:
                     reply = r.json()
-                    msg = reply["choices"][0]["message"]
-                    finish = reply["choices"][0].get("finish_reason")
+                    choice = reply["choices"][0]
+                    msg = choice["message"]
+                    finish = choice.get("finish_reason")
                 except (ValueError, KeyError, IndexError, TypeError):  # LM Studio's address without /v1 answers so
-                    s.error = (f"{base}/chat/completions answered with no reply from a model ({r.text[:ERROR_SHOWN]}): "
-                               "the address must be the API's own, which often ends in /v1 (LM Studio: "
-                               "http://127.0.0.1:1234/v1)")
+                    path, example = (("messages", "https://api.anthropic.com/v1") if native else
+                                     ("chat/completions", "LM Studio: http://127.0.0.1:1234/v1"))
+                    s.error = (f"{base}/{path} answered with no reply from a model ({r.text[:ERROR_SHOWN]}): "
+                               f"the address must be the API's own, which often ends in /v1 ({example})")
                     s.push("error", s.error)
                     return False
                 if isinstance(reply.get("usage"), dict):
-                    manager.account(s, reply["usage"] if claude else api_usage(reply["usage"]))
+                    manager.account(s, priced(api_usage(reply["usage"]), model if native else ""))
                 if msg.get("reasoning_content"):
                     s.push("think", msg["reasoning_content"][:REASONING_SHOWN])
                 if msg.get("content"):
                     s.push("text", msg["content"])
                 if finish in CUT_OFF:  # its tool call (or its arguments) cut off: a fresh session asks for less
                     s.output_limited = True
-                    s.error = "the model's reply reached its output limit, so its last tool call was cut off"
+                    # (Anthropic's own API says why in its own words: its thinking counts, so a lower effort helps)
+                    why = api_anthropic.stopped(choice) if native else ""
+                    s.error = f"{model} {why}" if why else                         "the model's reply reached its output limit, so its last tool call was cut off"
                     s.push("error", s.error)
                     return False
                 calls = msg.get("tool_calls") or []
                 # its reasoning goes back with the calls it made: DeepSeek's thinking mode refuses the next request
                 # without it ("The reasoning_content in the thinking mode must be passed back to the API": 106 times
                 # in a day, each a 5-10 minute wait); servers that don't send one get none back
+                # (and Anthropic's own blocks, thinking included, go back as they came: api_anthropic.NATIVE)
                 messages.append({k: v for k, v in msg.items()
-                                 if k in ("role", "content", "tool_calls", "reasoning_content", "anthropic_content")}
+                                 if k in ("role", "content", "tool_calls", "reasoning_content", api_anthropic.NATIVE)}
                                 | {"role": "assistant"})
                 if not calls:
+                    if native and (why := api_anthropic.stopped(choice)):
+                        # (after tool calls too: the app would say the session ended without compiling anything)
+                        s.error = f"{model} {why}"
+                        s.push("error", s.error)
+                        return False
                     if not used_tool:  # a model that can't call tools answers in words, and never starts
                         s.error = (f"{model} answered in words without calling a tool: helpers work through tools "
                                    "(claim_function, compile_and_diff...), so the model must support tool calls "
@@ -319,7 +317,10 @@ def plural(n: int, word: str) -> str:
 
 def api_usage(usage: dict) -> dict:
     """An OpenAI-compatible reply's usage as `usage` items count it: its prompt tokens include those served from the
-    provider's cache (OpenAI: prompt_tokens_details.cached_tokens, DeepSeek: prompt_cache_hit_tokens)."""
+    provider's cache (OpenAI: prompt_tokens_details.cached_tokens, DeepSeek: prompt_cache_hit_tokens). Anthropic's
+    Messages API reports input, cache reads and cache writes apart (input_tokens...)."""
+    if "input_tokens" in usage and "prompt_tokens" not in usage:
+        return api_anthropic.usage(usage)
     details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
     cached = number(details, "cached_tokens") or number(usage, "prompt_cache_hit_tokens")
     prompt, output = number(usage, "prompt_tokens"), number(usage, "completion_tokens")
@@ -328,13 +329,78 @@ def api_usage(usage: dict) -> dict:
     return {"input": max(0, prompt - cached), "cache_read": cached, "output": output, "turns": 1}
 
 
-def _post(client, url: str, headers: dict, request: dict, stop) -> httpx.Response:
+def priced(usage: dict, model: str) -> dict:
+    """`usage` with what it cost, where `model` is one of Anthropic's with a known price (ANTHROPIC_PRICES): the
+    budget in Settings then stops an Anthropic key's helpers too."""
+    if (price := ANTHROPIC_PRICES.get(model)) is not None and "input" in usage:
+        given, made, read = price
+        usage = usage | {"usd": (usage["input"] * given + usage["output"] * made + usage.get("cache_read", 0) * read
+                                 + usage.get("cache_write", 0) * given * CACHE_WRITE_PRICE) / 1e6}
+    return usage
+
+
+def _complete(client, base: str, headers: dict, request: dict, stop, native: bool = False) -> httpx.Response:
+    """Send a chat-completions request: to {base}/chat/completions, or for Anthropic's own API translated to
+    {base}/messages, its streamed answer put together and translated back (a 200 comes back as a chat-completions
+    reply; any other answer as it came). A thinking block the API refuses as bound to another conversation is stripped
+    and the request sent once more (api_anthropic.strip_thinking)."""
+    if not native:
+        return _post(client, f"{base}/chat/completions", headers, request, stop)
+
+    def send(body):
+        return _post(client, f"{base}/messages", headers, body, stop, lambda *a: _stream(*a, stop))
+
+    body = api_anthropic.request(request)
+    r = send(body)
+    if r.status_code == 400 and api_anthropic.refused_thinking(r.text):
+        r = send(api_anthropic.strip_thinking(body))
+    if r.status_code != 200:
+        return r
+    try:
+        answer = r.json()
+    except ValueError:
+        return r
+    if not isinstance(answer, dict) or not isinstance(answer.get("content"), list):
+        return r  # JSON, but no message (a proxy's page): the loop says what it answered
+    return httpx.Response(200, json=api_anthropic.reply(answer), request=r.request)
+
+
+def _stream(client, url: str, headers: dict, request: dict, stop) -> httpx.Response:
+    """Send a Messages request whose answer streams, and return it whole, as if it hadn't: an error event becomes the
+    answer it would have been (`_post` asks again after a 5xx), a stream that breaks off a dropped request. An answer
+    that isn't a stream (an error, a proxy without streaming) comes back as it is."""
+    with client.stream("POST", url, headers=headers, json=request) as r:
+        if r.status_code != 200 or "text/event-stream" not in r.headers.get("content-type", ""):
+            r.read()
+            return r
+
+        def events():
+            for line in r.iter_lines():
+                if stop.is_set():
+                    return
+                if line.startswith("data:"):
+                    try:
+                        event = json.loads(line[5:])
+                    except ValueError as e:  # a line cut short: the stream broke off
+                        raise httpx.RemoteProtocolError(f"a broken event in the reply's stream: {e}") from e
+                    if isinstance(event, dict):
+                        yield event
+
+        done = api_anthropic.streamed(events())
+        if done is not None:
+            return httpx.Response(done[0], json=done[1], request=r.request)
+        if stop.is_set():
+            return httpx.Response(STOPPED, text="stopped", request=r.request)
+        raise httpx.RemoteProtocolError("the reply's stream ended before the reply did")
+
+
+def _post(client, url: str, headers: dict, request: dict, stop, send=None) -> httpx.Response:
     """#154: a laggy gateway's dropped request, timeout or 5xx is asked again in place a few times. Ending the session
     on it threw the conversation away, so the helper started its function over and over."""
     for attempt in range(API_RETRIES + 1):
         last = attempt == API_RETRIES
         try:
-            r = client.post(url, headers=headers, json=request)
+            r = send(client, url, headers, request) if send else client.post(url, headers=headers, json=request)
         except httpx.TransportError:
             if last or stop.is_set():
                 raise
@@ -364,7 +430,10 @@ def fold(messages: list[dict], start: int, end: int, n: int, line: str) -> None:
 
 
 def _tokens(obj) -> int:
-    """A cautious token estimate (CHARS_PER_TOKEN)."""
+    """A cautious token estimate (CHARS_PER_TOKEN). Anthropic's own copy of a reply (api_anthropic.NATIVE) isn't
+    counted twice: its text is the message's, and its thinking's signature isn't what the model reads."""
+    if isinstance(obj, dict) and api_anthropic.NATIVE in obj:
+        obj = {k: v for k, v in obj.items() if k != api_anthropic.NATIVE}
     return len(obj if isinstance(obj, str) else json.dumps(obj)) // CHARS_PER_TOKEN + TOKENS_PER_MESSAGE
 
 
@@ -393,14 +462,26 @@ def fit(messages: list[dict], budget: int, keep: int = 2) -> int:
     return total
 
 
-def is_anthropic(options: dict) -> bool:
-    """An endpoint (or a session's options) on Anthropic's own API."""
-    return options.get("provider") == "anthropic"
+def model_efforts(entry: dict) -> list[str]:
+    """The efforts an endpoint's provider lists for its model in /models, in our order (DeepSeek: `"effort":
+    {"supported_levels": ["low", "high", "max"]}`); [] when it lists none, or can't be asked. DeepSeek takes the
+    others without a word ("minimal", "medium"), so the launcher offering all six said nothing of what it runs.
+    Anthropic's own API takes its own (api_anthropic.EFFORTS)."""
+    if api_anthropic.is_native(entry):
+        return list(api_anthropic.EFFORTS)
+    try:
+        r = httpx.get(entry["base_url"].rstrip("/") + "/models", headers=key_headers(entry), timeout=PROPS_TIMEOUT)
+        models = r.json().get("data") if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError, KeyError):
+        return []
+    model = next((m for m in models or [] if isinstance(m, dict) and m.get("id") == entry.get("model")), {})
+    levels = (model.get("effort") or {}).get("supported_levels") if isinstance(model.get("effort"), dict) else None
+    return [e for e in Api.efforts if e in (levels or ())]
 
 
-# Models an endpoint lists that can't do a helper's work (no chat with tool calls): images and video, speech in or
-# out, realtime and live translation, embeddings, rerankers, moderation, OCR, machine translation. A cloud
-# subscription's list through one OpenAI-compatible address held 104 models, 37 of them these.
+_WINDOWS: dict[tuple[str, str], int] = {}  # an Anthropic model's context, as its Models API said it
+
+
 NOT_CHAT = re.compile(r"image|embed|rerank|realtime|livetranslate|audio|asr|tts|whisper|transcri|speech|dall-e|"
                       r"sora|moderation|ocr|tingwu|^wan\d|(^|[-/])mt-|(^|/)z-image", re.I)
 
@@ -415,203 +496,28 @@ def key_headers(options: dict) -> dict:
     return {"Authorization": f"Bearer {options['api_key']}"} if options.get("api_key") else {}
 
 
-def anthropic_client(options: dict):
-    """The anthropic SDK's client for an endpoint: its key, and its address (Anthropic's, or a proxy of it)."""
-    import anthropic  # (here: only Anthropic endpoints need it)
-
-    return anthropic.Anthropic(api_key=options.get("api_key") or None, base_url=options.get("base_url") or None,
-                               timeout=anthropic.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT),
-                               max_retries=ANTHROPIC_RETRIES)
-
-
-def anthropic_models(options: dict) -> list[dict]:
-    """The models an Anthropic key can use, newest first, as the launcher lists them."""
-    with anthropic_client(options) as client:
-        return [{"id": m.id, "name": m.display_name or m.id} for m in client.models.list()]
-
-
-_WINDOWS: dict[str, int] = {}  # a model's context, as the Models API said it (anthropic_window)
-
-
-def anthropic_window(client, options: dict) -> int:
-    """An Anthropic model's context in tokens: what the user set on the endpoint, else what the Models API says
-    (max_input_tokens: a million for Opus 5.5). The 128K every remote API was given cut a 2,182-instruction
-    function's brief and diff out of the conversation each step, so the helper saw only its latest answer."""
+def context_window(client, base: str, options: dict, native: dict | None = None) -> int:
+    """The model's context in tokens: what the user set, else what Anthropic's Models API says (`native`: its
+    headers; max_input_tokens, a million for Opus 5.5: the 128K every remote API was given cut a 2,182-instruction
+    function's brief and diff out of the conversation each step), else what a llama.cpp server reports (/props),
+    else a guess (local servers often run small contexts)."""
     try:
         if int(options.get("context_tokens") or 0) >= MIN_CONTEXT:
             return int(options["context_tokens"])
     except (TypeError, ValueError):
         pass
-    model = options.get("model") or ""
-    if model not in _WINDOWS:
-        try:
-            _WINDOWS[model] = int(client.models.retrieve(model).max_input_tokens or REMOTE_CONTEXT)
-        except Exception:  # (the SDK's errors, an old model without the field): what other remote APIs get
-            return REMOTE_CONTEXT
-    return _WINDOWS[model]
-
-
-def anthropic_request(model: str, messages: list[dict], schema: list[dict], effort: str | None) -> dict:
-    """The loop's conversation (OpenAI-shaped: what fold and fit work on) as a Messages API request. The system prompt
-    and the tools come first and stay the same, and the whole request is cached up to its end each step, so each step
-    reads the conversation so far from the cache. An assistant turn goes back as the API sent it (its thinking with
-    it); one the loop made itself (a fold) as its text and tool calls. Each run of tool results is one user turn."""
-    out: list[dict] = []
-    results: list[dict] = []
-
-    def flush() -> None:
-        if results:
-            out.append({"role": "user", "content": list(results)})
-            results.clear()
-    for m in messages:
-        if m["role"] == "system":
-            continue
-        if m["role"] == "tool":
-            results.append({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m.get("content") or "(no output)"})
-            continue
-        flush()
-        if m["role"] == "assistant":
-            out.append({"role": "assistant", "content": m.get("anthropic_content") or _anthropic_blocks(m)})
-        else:
-            out.append({"role": "user", "content": m.get("content") or ""})
-    flush()
-    _pair(out)
-    request = {"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": out,
-               "system": "\n\n".join(m["content"] for m in messages if m["role"] == "system"),
-               "tools": [{"name": t["function"]["name"], "description": t["function"]["description"],
-                          "input_schema": t["function"]["parameters"]} for t in schema],
-               "tool_choice": {"type": "auto"}, "cache_control": {"type": "ephemeral"}}
-    if ANTHROPIC_BOUND.search(model):
-        request["thinking"] = {"type": "adaptive", "display": "summarized",
-                               "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
-        request["betas"] = ANTHROPIC_BETAS
-    elif not ANTHROPIC_NO_ADAPTIVE.search(model):
-        request["thinking"] = {"type": "adaptive", "display": "summarized"}
-    if effort:
-        request["output_config"] = {"effort": effort if effort in ANTHROPIC_EFFORTS else "low"}
-    return request
-
-
-def _pair(turns: list[dict]) -> None:
-    """Every tool call answered in the turn after it, and no result without its call, as the Messages API requires
-    (it refuses the whole request otherwise, a 400 the helper can't get past): a call cut off before its result gets
-    one saying so (ANTHROPIC_NO_RESULT), and a result whose call is gone (folded or trimmed away) is dropped."""
-    def calls(turn: dict | None) -> list:
-        if turn is None or turn["role"] != "assistant" or not isinstance(turn["content"], list):
-            return []
-        return [b.get("id") for b in turn["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
-
-    i = 0
-    while i < len(turns):
-        ids = calls(turns[i])
-        if ids:
-            nxt = turns[i + 1] if i + 1 < len(turns) else None
-            if nxt is None or nxt["role"] != "user" or not isinstance(nxt["content"], list):
-                nxt = {"role": "user", "content": []}
-                turns.insert(i + 1, nxt)
-            have = {b.get("tool_use_id") for b in nxt["content"] if b.get("type") == "tool_result"}
-            nxt["content"][:0] = [{"type": "tool_result", "tool_use_id": x, "content": ANTHROPIC_NO_RESULT,
-                                   "is_error": True} for x in ids if x not in have]
-        elif turns[i]["role"] == "user" and isinstance(turns[i]["content"], list):
-            asked = set(calls(turns[i - 1] if i else None))
-            turns[i]["content"] = [b for b in turns[i]["content"]
-                                   if b.get("type") != "tool_result" or b.get("tool_use_id") in asked]
-            if not turns[i]["content"]:
-                turns.pop(i)
-                continue
-        i += 1
-
-
-def _anthropic_blocks(m: dict) -> list[dict]:
-    blocks = [{"type": "text", "text": m["content"]}] if m.get("content") else []
-    for c in m.get("tool_calls") or []:
-        try:
-            given = json.loads(c["function"].get("arguments") or "{}")
-        except ValueError:
-            given = {}
-        blocks.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": given})
-    return blocks or [{"type": "text", "text": "(nothing)"}]
-
-
-def anthropic_message(reply: dict) -> dict:
-    """A Messages API reply as the loop's assistant message: its text, its tool calls, its thinking's summary for the
-    feed, and the reply's blocks as they are, to send back."""
-    blocks = reply["content"]
-    text = "\n".join(b["text"] for b in blocks if b.get("type") == "text" and b.get("text"))
-    if reply.get("stop_reason") == "refusal":
-        why = (reply.get("stop_details") or {}).get("category") or "no reason given"
-        text = (text + "\n" if text else "") + f"(the model declined to go on: {why})"
-    msg = {"role": "assistant", "content": text or None, "anthropic_content": blocks}
-    thought = "\n".join(b.get("thinking") or "" for b in blocks if b.get("type") == "thinking").strip()
-    if thought:
-        msg["reasoning_content"] = thought
-    calls = [{"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b.get("input") or {})}}
-             for b in blocks if b.get("type") == "tool_use"]
-    if calls:
-        msg["tool_calls"] = calls
-    return msg
-
-
-def anthropic_usage(usage: dict, model: str = "") -> dict:
-    """A Messages API reply's usage as `usage` items count it (its input tokens leave out the cached ones), with what
-    it cost when the model's price is known."""
-    out = {"input": number(usage, "input_tokens"), "output": number(usage, "output_tokens"),
-           "cache_read": number(usage, "cache_read_input_tokens"),
-           "cache_write": number(usage, "cache_creation_input_tokens"), "turns": 1}
-    if (price := ANTHROPIC_PRICES.get(model)) is not None:
-        given, made, read = price
-        out["usd"] = (out["input"] * given + out["output"] * made + out["cache_read"] * read
-                      + out["cache_write"] * given * CACHE_WRITE_PRICE) / 1e6
-    return out
-
-
-class _Answered:
-    """A Messages API reply in the shape the loop reads an OpenAI-compatible one in (status 200, `json()`)."""
-    status_code, text = 200, ""
-
-    def __init__(self, reply: dict):
-        self.reply = reply
-
-    def json(self) -> dict:
-        return {"choices": [{"message": anthropic_message(self.reply), "finish_reason": self.reply.get("stop_reason")}],
-                "usage": anthropic_usage(self.reply.get("usage") or {}, self.reply.get("model") or "")}
-
-
-def anthropic_post(client, model: str, messages: list[dict], schema: list[dict], effort: str | None):
-    """One step on Anthropic's API: the reply, or the error response the loop reads like any server's (its status and
-    text: a usage limit, no credit, a context too small). A dropped connection the SDK retried is raised."""
-    import anthropic
-
-    try:
-        return _Answered(client.beta.messages.create(**anthropic_request(model, messages, schema, effort)).to_dict())
-    except anthropic.APIStatusError as e:
-        return e.response
-
-
-def model_efforts(entry: dict) -> list[str]:
-    """The efforts an endpoint's provider lists for its model in /models, in our order (DeepSeek: `"effort":
-    {"supported_levels": ["low", "high", "max"]}`); [] when it lists none, or can't be asked. DeepSeek takes the
-    others without a word ("minimal", "medium"), so the launcher offering all six said nothing of what it runs."""
-    if is_anthropic(entry):
-        return list(ANTHROPIC_EFFORTS)
-    try:
-        r = httpx.get(entry["base_url"].rstrip("/") + "/models", headers=key_headers(entry), timeout=PROPS_TIMEOUT)
-        models = r.json().get("data") if r.status_code == 200 else None
-    except (httpx.HTTPError, ValueError, AttributeError, KeyError):
-        return []
-    model = next((m for m in models or [] if isinstance(m, dict) and m.get("id") == entry.get("model")), {})
-    levels = (model.get("effort") or {}).get("supported_levels") if isinstance(model.get("effort"), dict) else None
-    return [e for e in Api.efforts if e in (levels or ())]
-
-
-def context_window(client, base: str, options: dict) -> int:
-    """The model's context in tokens: what the user set, else what a llama.cpp server reports (/props), else a
-    guess (local servers often run small contexts)."""
-    try:
-        if int(options.get("context_tokens") or 0) >= MIN_CONTEXT:
-            return int(options["context_tokens"])
-    except (TypeError, ValueError):
-        pass
+    if native is not None:
+        model = options.get("model") or ""
+        if (base, model) not in _WINDOWS:
+            try:
+                r = client.get(f"{base}/models/{model}", headers=native, timeout=PROPS_TIMEOUT)
+                n = r.json().get("max_input_tokens") if r.status_code == 200 else None
+            except (httpx.HTTPError, ValueError, AttributeError):
+                n = None
+            if not isinstance(n, int) or n < MIN_CONTEXT:
+                return REMOTE_CONTEXT
+            _WINDOWS[(base, model)] = n
+        return _WINDOWS[(base, model)]
     if is_local(base):
         try:
             r = client.get(re.sub(r"/v1$", "", base) + "/props", timeout=PROPS_TIMEOUT)

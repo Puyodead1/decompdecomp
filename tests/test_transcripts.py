@@ -4,7 +4,7 @@ import json
 
 from decompnet.app import agents, tools, transcripts
 
-from .test_agents import URL, Quick, _FakeClaude, _game, _no_agent_settings
+from .test_agents import URL, Quick, _anthropic_api, _game, _no_agent_settings
 
 
 def test_a_transcript_keeps_no_keys_and_stays_within_bounds(tmp_path, monkeypatch):
@@ -33,8 +33,6 @@ def test_a_transcript_keeps_no_keys_and_stays_within_bounds(tmp_path, monkeypatc
 def test_an_api_helpers_session_is_kept_with_its_tool_calls(tmp_path, monkeypatch):
     """A helper working alone on a server can only be understood afterwards: its prompt, words, and each tool call
     with what the tool answered are kept for its card's Full transcript."""
-    from decompnet.agents import api
-
     _no_agent_settings(monkeypatch)
     net = _game(tmp_path)
     m = agents.Manager(net, tmp_path, URL)
@@ -45,17 +43,19 @@ def test_an_api_helpers_session_is_kept_with_its_tool_calls(tmp_path, monkeypatc
                   {"provider": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-opus-5-5",
                    "api_key": "sk-ant-secret", "per_session": 1})
     s.stop = Quick()
-    claim = {"content": [{"type": "tool_use", "id": "toolu_1", "name": "claim_function", "input": {}}],
-             "stop_reason": "tool_use", "usage": {}}
-    done = {"content": [{"type": "text", "text": "I'm done."}], "stop_reason": "end_turn", "usage": {}}
-    monkeypatch.setattr(api, "anthropic_client", lambda options: _FakeClaude([claim, done]))
+    usage = {"input_tokens": 1, "output_tokens": 1}
+    claim = {"id": "msg_1", "model": "claude-opus-5-5", "stop_reason": "tool_use", "usage": usage,
+             "content": [{"type": "tool_use", "id": "toolu_1", "name": "claim_function", "input": {}}]}
+    done = {"id": "msg_2", "model": "claude-opus-5-5", "stop_reason": "end_turn", "usage": usage,
+            "content": [{"type": "text", "text": "I'm done."}]}
+    _anthropic_api(monkeypatch, [claim, done])
     sessions = []
     real_end = m._session_end
     monkeypatch.setattr(m, "_session_end", lambda *a: (sessions.append(a[1]), real_end(*a), Quick.set(s.stop)))
     m._run(s)
     got = m.transcript(s.id, sessions[0])
     kinds = [e["kind"] for e in got["entries"]]
-    assert kinds[0] == "prompt" and "call" in kinds and "result" in kinds and "text" in kinds
+    assert "call" in kinds and "result" in kinds and "text" in kinds and kinds.index("prompt") < kinds.index("call")
     call = next(e for e in got["entries"] if e["kind"] == "call")
     assert json.loads(call["text"]) == {"tool": "claim_function", "arguments": {}}
     assert "CLAIMED" in next(e for e in got["entries"] if e["kind"] == "result")["text"]

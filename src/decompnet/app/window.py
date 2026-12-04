@@ -6,7 +6,8 @@ the app asking (it crashed, or the page couldn't answer a close), the app quits,
 working; then they carry on in the background, the tray icon or `decomp` opens the window again. A Windows window
 whose WebView2 browser process died isn't the user closing it: a new one opens (#154).
 
-No browser is involved: the page is served only to a window whose user agent carries the per-launch secret.
+No browser is involved: the page is served only to a window whose user agent carries the per-launch secret. The one
+exception is `decomp serve` (sessions.py), which pairs a browser once through a link shown in its terminal.
 """
 
 from __future__ import annotations
@@ -95,7 +96,8 @@ def missing() -> str | None:
         return None
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):  # over ssh, or a text console
         return ("decompdecomp opens its own window, and there's no desktop here to show it on. "
-                "Start decompdecomp from a terminal in your desktop session (or from the apps menu).")
+                "Start decompdecomp from a terminal in your desktop session (or from the apps menu), or run "
+                "`decomp serve` to use it from a browser through an SSH tunnel.")
     probe = 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.1")'
     try:
         ok = subprocess.run([SYSTEM_PYTHON, "-I", "-c", probe], capture_output=True, timeout=CHECK_SECONDS).returncode == 0
@@ -284,5 +286,6 @@ def token_of(user_agent: str) -> str:
 
 
 def request_token(request) -> str:
-    """The window secret a request's user agent carries; URLs and cookies must not grant access to the app."""
+    """The window secret a request's user agent carries; URLs and cookies must not grant access to the app — the one
+    exception is `decomp serve`, where a one-time link's cookie is all a browser can carry (sessions.py, cli.py)."""
     return token_of(request.headers.get("user-agent", ""))

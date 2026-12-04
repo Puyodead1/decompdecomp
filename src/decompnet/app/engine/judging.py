@@ -11,6 +11,7 @@ from pathlib import Path
 from ... import consoles, scoring
 from ...network import (
     COMPILE_LIMIT,
+    LIMIT_EXEMPT,
     MACHINE_AGENTS,
     WAITING,
     Agent,
@@ -205,10 +206,10 @@ class JudgeMixin:
         without a better score (COMPILE_LIMIT times the move-on number, in a row or not), ROM and project mode
         alike: it runs before they part. The move-on number counts them in a row, so a better score now and then
         started it again, and an agent could keep going past it (n-delic/decompdecomp#286). A compile that beats the
-        claim's best doesn't count. None: the compile goes ahead (no claim, not open, one of decompdecomp's own
-        workers, you in the editor, or a room member's agent on the host: its own app counts its compiles, and the
-        host only confirms what it sends, so how a host judges a member's match stays as it was)."""
-        if agent.name in ("you", *MACHINE_AGENTS):
+        claim's best doesn't count. None: the compile goes ahead (no claim, not open, LIMIT_EXEMPT: one of
+        decompdecomp's own workers or you in the editor, or a room member's agent on the host: its own app counts its
+        compiles, and the host only confirms what it sends, so how a host judges a member's match stays as it was)."""
+        if agent.name in LIMIT_EXEMPT:
             return None
         row = self.store.one("SELECT origin FROM agents WHERE id=?", agent.id)
         if row is not None and (row["origin"] or "").startswith("collab:"):
@@ -217,6 +218,8 @@ class JudgeMixin:
             fn = self._function(function, project)
         except NetworkError:
             return None  # the compile path says what's wrong with the name
+        with self.store.tx() as db:  # a claim past its time holds nothing: the compile claims the function afresh
+            self._expire_claims(db)
         progress = self.claim_progress(agent, fn) if fn["status"] == "open" else None
         if progress is None or progress["no_gain"] < compile_limit(progress["after"]):
             return None
