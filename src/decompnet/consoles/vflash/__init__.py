@@ -222,7 +222,8 @@ class VFlash(Console):
 
     splits_sources = True  # a source file is a unit of functions.json (scratch.split_unit)
 
-    def split_source(self, fp, version: str, source: str, at: str, new: str) -> dict:
+    def split_source(self, fp, version: str, source: str, at: str, new: str, keep: set[str] = frozenset()) -> dict:
+        # (`keep` isn't read: the new file takes its source's flags whole, as V.Flash's per-file -O flags are)
         from . import scratch
 
         return scratch.split_unit(Path(fp.root), version, source, at, new)

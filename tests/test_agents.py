@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from decompnet import agents as kinds
@@ -1731,91 +1732,32 @@ def test_an_oauth_refresh_the_provider_no_longer_takes_is_a_failed_sign_in():
     assert agents.AUTH_FAILED.search('{"error":"invalid_grant","error_description":"Invalid refresh token"}')
 
 
-class _FakeClaude:
-    """The anthropic SDK's client, answering from a list: what each request asked for is kept."""
+def _anthropic_api(monkeypatch, replies) -> list:
+    """Anthropic's own API answering from a list of Messages answers, streamed as the API streams them (the Models
+    API, asked for a model's context, has nothing to say): what each request sent is kept."""
+    from .test_api_anthropic import events, sse
 
-    def __init__(self, replies):
-        self.replies, self.sent = list(replies), []
-        self.beta = self.messages = self
-        self.models = type("Models", (), {"retrieve": lambda _, model: type("M", (), {"max_input_tokens": 1000000})()})()
+    left, sent, real = list(replies), [], httpx.Client
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def create(self, **request):
-        self.sent.append(json.loads(json.dumps(request)))
-        reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
-        return type("Reply", (), {"to_dict": lambda self, r=reply: r})()
+    def answer(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        sent.append(json.loads(request.content))
+        return sse(events(left.pop(0)))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(answer), **kw))
+    return sent
 
 
-def _claude_reply(name, args, n):
-    return {"content": [{"type": "thinking", "thinking": f"plan {n}", "signature": f"sig{n}"},
-                        {"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": args}],
-            "stop_reason": "tool_use", "model": "claude-opus-5-5",
-            "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 900,
-                      "cache_creation_input_tokens": 50}}
-
-
-def test_an_api_helper_works_on_anthropics_own_api(tmp_path, monkeypatch):
-    """An Anthropic API key's credits, apart from a Claude Code subscription: the API helper speaks the Messages API.
-    Its thinking goes back as it came, tool results go back as one user turn, the request is cached to its end, and
-    a fold (which changes the history the thinking was made in) asks the API to drop those blocks, not refuse."""
+def test_an_anthropic_helpers_tokens_are_priced_for_the_budget():
+    """The Messages API says tokens, not dollars: a known model's price makes them dollars, so the budget in Settings
+    stops an Anthropic key's helpers too (cache writes at 1.25 times the input)."""
     from decompnet.agents import api
 
-    _no_agent_settings(monkeypatch)
-    net = _game(tmp_path, functions=1)
-    m = agents.Manager(net, tmp_path, URL)
-    m.prompt = lambda s: "task"
-    s = m._record("game", "api", "api-claude-opus-5-5-1", "Anthropic #1",
-                  {"provider": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-opus-5-5",
-                   "api_key": "sk-ant-x", "per_session": 1, "effort": "minimal"})
-    s.stop = Quick()
-
-    def call(net, agent, slug, name, args):
-        if name == "claim_function":
-            return f"## CLAIMED: game/{net.claim_row(agent, slug)['name']}"
-        with net.store.tx() as db:
-            db.execute("UPDATE functions SET status='matched' WHERE name=?", (args["function"],))
-            db.execute("DELETE FROM claims WHERE agent_id=?", (agent.id,))
-        return f"✅ MATCH! {args['function']} is byte-identical"
-    monkeypatch.setattr(agents.tools, "call", call)
-    fake = _FakeClaude([_claude_reply("claim_function", {}, 1),
-                        _claude_reply("compile_and_diff", {"function": "f0", "source": "int f;"}, 2)])
-    monkeypatch.setattr(api, "anthropic_client", lambda options: fake)
-    m._run(s)
-    first, second = fake.sent
-    assert first["model"] == "claude-opus-5-5" and first["system"] and first["messages"][0] == {"role": "user", "content": "task"}
-    assert {t["name"] for t in first["tools"]} >= {"claim_function", "compile_and_diff"}
-    assert all("input_schema" in t for t in first["tools"]) and first["cache_control"] == {"type": "ephemeral"}
-    assert first["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
-    assert first["betas"] == api.ANTHROPIC_BETAS and first["output_config"] == {"effort": "low"}
-    assistant, results = second["messages"][1:3]
-    assert assistant["content"][0] == {"type": "thinking", "thinking": "plan 1", "signature": "sig1"}
-    assert results == {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
-                                                    "content": "## CLAIMED: game/f0"}]}
-    row = net.store.one("SELECT * FROM helper_sessions WHERE helper_id=?", s.id)
-    assert (row["input_tokens"], row["cache_read_tokens"], row["cache_write_tokens"]) == (200, 1800, 100)
-    assert row["usd"] == pytest.approx((200 * 4 + 40 * 20 + 1800 * 0.2 + 100 * 4 * 1.25) / 1e6)  # (the budget counts it)
-    assert net.store.one("SELECT status FROM functions WHERE name='f0'")["status"] == "matched"
-
-
-def test_an_anthropic_rate_limit_waits_like_any_servers():
-    import anthropic
-    import httpx2
-
-    from decompnet.agents import api
-
-    response = httpx2.Response(429, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"),
-                               json={"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}},
-                               headers={"retry-after": "30"})
-    fake = _FakeClaude([anthropic.RateLimitError("slow down", response=response, body=None)])
-    r = api.anthropic_post(fake, "claude-opus-5-5", [{"role": "user", "content": "task"}], [], None)
-    assert r.status_code == 429 and "slow down" in r.text and api._retry_after(r)
+    used = api.priced(api.api_usage({"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 900,
+                                     "cache_creation_input_tokens": 50}), "claude-opus-5-5")
+    assert used["usd"] == pytest.approx((100 * 4 + 20 * 20 + 900 * 0.2 + 50 * 4 * 1.25) / 1e6)
+    assert "usd" not in api.priced(api.api_usage({"prompt_tokens": 10, "completion_tokens": 2}), "")
+    assert "usd" not in api.priced(api.api_usage({"input_tokens": 1, "output_tokens": 1}), "a-model-with-no-price")
 
 
 def test_an_anthropic_helper_keeps_as_much_of_its_conversation_as_its_model_takes():
@@ -1823,52 +1765,29 @@ def test_an_anthropic_helper_keeps_as_much_of_its_conversation_as_its_model_take
     step: its model's own context (the Models API), or what the user set."""
     from decompnet.agents import api
 
-    fake = _FakeClaude([])
-    assert api.anthropic_window(fake, {"model": "claude-opus-5-5"}) == 1000000
-    assert api.anthropic_window(fake, {"model": "claude-opus-5-5", "context_tokens": 200000}) == 200000
+    asked = []
+
+    class Client:
+        def get(self, url, headers=None, timeout=None):
+            asked.append((url, headers))
+            return httpx.Response(200, json={"id": "claude-opus-5-5", "max_input_tokens": 1000000},
+                                  request=httpx.Request("GET", url))
+    native = {"x-api-key": "sk-ant-x"}
+    base = "https://api.anthropic.com/v1"
+    assert api.context_window(Client(), base, {"model": "claude-opus-5-5"}, native) == 1000000
+    assert asked == [(f"{base}/models/claude-opus-5-5", native)]
+    assert api.context_window(Client(), base, {"model": "claude-opus-5-5", "context_tokens": 200000}, native) == 200000
+    assert api.context_window(Client(), base, {"model": "claude-opus-5-5"}, native) == 1000000 and len(asked) == 1
 
 
-def test_an_anthropic_request_answers_every_call_and_drops_results_without_one():
-    """The Messages API refuses a whole request with a tool call left unanswered, or a result whose call is gone: a
-    call cut off before its result gets one saying so, and an orphaned result goes."""
-    from decompnet.agents import api
+def test_an_anthropic_endpoint_saved_without_v1_still_reaches_the_api():
+    """The fork's Anthropic preset was saved as https://api.anthropic.com (the anthropic SDK added /v1)."""
+    from decompnet.agents import api_anthropic
 
-    calls = [{"id": i, "type": "function", "function": {"name": "claim_function", "arguments": "{}"}} for i in "ab"]
-    convo = [{"role": "system", "content": "rules"}, {"role": "user", "content": "go"},
-             {"role": "assistant", "content": None, "tool_calls": calls},
-             {"role": "tool", "tool_call_id": "a", "content": "claimed f"},
-             {"role": "user", "content": "carry on"},
-             {"role": "tool", "tool_call_id": "gone", "content": "orphan"},
-             {"role": "assistant", "content": None, "tool_calls": calls[:1]}]
-    sent = api.anthropic_request("claude-opus-5-5", convo, [], None)["messages"]
-    assert [m["role"] for m in sent] == ["user", "assistant", "user", "user", "assistant", "user"]
-    results = sent[2]["content"]
-    assert [(b["tool_use_id"], b["content"]) for b in results] == [("b", api.ANTHROPIC_NO_RESULT), ("a", "claimed f")]
-    assert results[0]["is_error"] and sent[3] == {"role": "user", "content": "carry on"}
-    assert sent[5]["content"] == [{"type": "tool_result", "tool_use_id": "a", "content": api.ANTHROPIC_NO_RESULT,
-                                   "is_error": True}]
-    assert "orphan" not in str(sent)
-
-
-@pytest.mark.parametrize("model,thinking,betas", [
-    ("claude-opus-5-5", {"type": "adaptive", "display": "summarized",
-                         "block_binding": {"prefix_mismatch_behavior": "drop_block"}}, True),
-    ("claude-fable-5-1", {"type": "adaptive", "display": "summarized",
-                          "block_binding": {"prefix_mismatch_behavior": "drop_block"}}, True),
-    ("claude-opus-4-6", {"type": "adaptive", "display": "summarized"}, False),
-    ("claude-sonnet-4-6", {"type": "adaptive", "display": "summarized"}, False),
-    ("claude-haiku-4-5", None, False),
-    ("claude-sonnet-4-5-20250929", None, False),
-    ("claude-3-7-sonnet-20250219", None, False),
-])
-def test_only_claude_5_models_get_thinking_bound_to_the_conversation(model, thinking, betas):
-    """The binding beta's `drop_block` is a Claude 5 setting: an older model with adaptive thinking takes it plain,
-    and one without (Claude 3, 4.0-4.5) gets no thinking settings it would refuse."""
-    from decompnet.agents import api
-
-    request = api.anthropic_request(model, [{"role": "user", "content": "go"}], [], None)
-    assert request.get("thinking") == thinking
-    assert ("betas" in request) == betas
+    assert api_anthropic.base_url("https://api.anthropic.com") == "https://api.anthropic.com/v1"
+    assert api_anthropic.base_url("https://api.anthropic.com/v1/messages") == "https://api.anthropic.com/v1"
+    assert api_anthropic.base_url("https://proxy.example/anthropic") == "https://proxy.example/anthropic"
+    assert api_anthropic.is_native({"provider": "anthropic", "base_url": "https://api.anthropic.com"})
 
 
 def test_a_long_diff_comes_a_page_at_a_time(tmp_path):

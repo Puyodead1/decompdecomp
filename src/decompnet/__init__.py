@@ -2,7 +2,7 @@
 
 import sys
 
-__version__ = "1.0.10-alpha.3+puyo.2"
+__version__ = "1.0.11-alpha.1+puyo.1"
 
 
 def utf8_output() -> None:

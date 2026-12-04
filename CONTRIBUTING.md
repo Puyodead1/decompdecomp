@@ -27,6 +27,7 @@ decompdecomp is Python 3.12+, managed with [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/n-delic/decompdecomp && cd decompdecomp
 uv sync
 uv run decomp                 # the development copy, in its own window (projects in ~/Decomp-dev, or $DECOMP_HOME)
+uv run decomp serve           # the same with no window: the TUI here, the GUI paired to a browser (docs/TUI.md)
 uv run pytest -q              # the tests
 uv run pytest tests/test_ps2.py -q   # one file
 uv run ruff check src tests projects   # the linter
@@ -52,6 +53,10 @@ out. Read them first.** In short:
 - Don't add a dependency for a few lines. capstone, pyelftools and httpx are already there.
 - Errors shown to users or agents are sentences they can act on.
 - `uv run ruff check src tests projects` passes. There's no formatter: don't reformat code you didn't change.
+- **The TUI reads the API.** `decomp serve`'s terminal front end (`src/decompnet/app/tui`) is a client of the
+  `/api/` routes, and `tests/test_tui.py` runs it against the real app. If your change to a route fails that test,
+  update the TUI where it uses what changed (`tui/client.py`'s `READS` lists every field it reads) in the same pull
+  request. [docs/TUI.md](docs/TUI.md) says how the TUI works inside.
 
 Some things we won't merge:
 
@@ -329,7 +334,7 @@ connector, `agents/__init__.py`.
 | `agents/zcode.py` | ZCode CLI | `zcode --output-format stream-json`, its own settings file for the app's MCP server, the prompt in an attached file |
 | `agents/ohmy.py` | Oh My Pi | `omp -p --mode json`, a settings overlay that keeps the user's own MCP servers out and the session's `.mcp.json` in |
 | `agents/commandcode.py` | Command Code | npm CLI, `command-code -p --output-format json` with a private home: "dont-ask" permissions allowing only the app's MCP server; its models from `--list-models` |
-| `agents/api.py` | API helper | No program: the app's own loop for any OpenAI-compatible API, and the saved endpoints' presets |
+| `agents/api.py` | API helper | No program: the app's own loop for any OpenAI-compatible API and Anthropic's Messages API (`agents/api_anthropic.py`), and the saved endpoints' presets |
 
 Around them:
 

@@ -48,6 +48,12 @@ def test_an_endpoint_offers_the_efforts_its_provider_lists_for_its_model(tmp_pat
     assert "efforts" not in s.endpoint(e["id"])
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: (_ for _ in ()).throw(httpx.ConnectError("down")))
     assert api.model_efforts(s.endpoint(e["id"])) == []
+def test_anthropic_endpoint_uses_its_openai_compatible_address(tmp_path):
+    """Its native /v1/messages isn't the chat-completions format: a base ending in /messages answered 404."""
+    s = Settings(tmp_path / "settings.json")
+    e = s.save_endpoint({"provider": "anthropic", "api_key": "sk-ant-test"})
+    assert e["name"] == "Anthropic" and e["base_url"] == "https://api.anthropic.com/v1" and e["model"].startswith("claude-")
+    assert not api.is_local(e["base_url"])
 
 
 def test_endpoints_are_added_changed_and_removed(tmp_path):

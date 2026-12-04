@@ -18,6 +18,26 @@ PAGE = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=d
         "padding:3rem 1rem;max-width:40rem;margin:auto'>")
 
 
+def redeem(request: Request, paired: browsers.Browsers) -> Response | None:
+    """/pair with a code from Settings or `decomp pair` (pages.py has the route, which takes `decomp serve`'s codes
+    too): the page that pairs this browser, for good, or None when the code isn't one of these (used, too old, wrong)."""
+    token = paired.redeem(request.query_params.get("code", ""),
+                          browsers.browser_name(request.headers.get("user-agent", "")))
+    if token is None:
+        return None
+    # a page that moves on by itself, not a redirect: the cookie then goes with a navigation that starts here
+    res = HTMLResponse(PAGE + "<meta http-equiv=refresh content='0;url=/'><p>This browser is paired. Opening "
+                       "decompdecomp…</p>", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    res.set_cookie(browsers.COOKIE, token, max_age=SESSION_SECONDS, path="/", httponly=True, samesite="lax",
+                   secure=secure)
+    return res
+
+
+REFUSED = (PAGE + "<p><b>This link was used already, or it's too old.</b></p><p>Ask for a new one: "
+           "<code>decomp pair</code> on the computer decompdecomp runs on.</p>")
+
+
 def register(app: App) -> None:
     mcp, guard, body, fail, host_ok, paired = app.mcp, app.guard, app.body, app.fail, app.host_ok, app.browsers
 
@@ -28,23 +48,6 @@ def register(app: App) -> None:
             return f"https://{host.removesuffix(':443')}/pair?code={code}"
         name = browsers.tailnet_name()
         return f"https://{name}/pair?code={code}" if name else f"http://{host}/pair?code={code}"
-
-    @mcp.custom_route("/pair", methods=["GET"])
-    async def pair(request: Request) -> Response:
-        if not host_ok(request):
-            return Response(status_code=403)
-        token = paired.redeem(request.query_params.get("code", ""),
-                              browsers.browser_name(request.headers.get("user-agent", "")))
-        if token is None:
-            return HTMLResponse(PAGE + "<p><b>This link was used already, or it's too old.</b></p><p>Ask for a new one: "
-                                "<code>decomp pair</code> on the computer decompdecomp runs on.</p>", status_code=400)
-        # a page that moves on by itself, not a redirect: the cookie then goes with a navigation that starts here
-        res = HTMLResponse(PAGE + "<meta http-equiv=refresh content='0;url=/'><p>This browser is paired. Opening "
-                           "decompdecomp…</p>", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
-        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-        res.set_cookie(browsers.COOKIE, token, max_age=SESSION_SECONDS, path="/", httponly=True, samesite="lax",
-                       secure=secure)
-        return res
 
     @mcp.custom_route("/manifest.webmanifest", methods=["GET"])
     async def manifest(request: Request) -> Response:

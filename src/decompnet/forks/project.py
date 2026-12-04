@@ -111,9 +111,8 @@ _CHECK = re.compile(r"^build (\S+[/\\]ok): check\b")  # dtk-template writes buil
 # build.ninja's top-level variables (`PY = /path/python`) and rules' commands (`  command = /path/tool ...`): the
 # program each runs first (build_problem)
 _NINJA_PROGRAM = re.compile(r"^(?:([A-Za-z_][\w.-]*)|\s+command)\s*=\s*(.*)$")
-# a line ending in an odd number of $ goes on after the next line's indent ($$ before it is a dollar): ninja_syntax
-# wraps long lines so, "command = $" with the program next, or at a space inside a quoted path
-_NINJA_CONTINUATION = re.compile(r"(?<!\$)((?:\$\$)*)\$\n[ \t]*")
+# a line ending in an odd number of $ goes on, on the next line ($$ before it is a dollar): _ninja_lines
+_NINJA_CONTINUED = re.compile(r"(?<!\$)(?:\$\$)*\$$")
 # ninja's escapes for a space, a colon and a dollar ($PY and ${cc} are variables, left as they are)
 _NINJA_ESCAPE = re.compile(r"\$([ :$])")
 # A target the build couldn't make: ninja's "FAILED: out.o", make's "make: *** [Makefile:12: out.o] Error 1"
@@ -123,6 +122,33 @@ _FAILED = re.compile(r"^FAILED: (.+)$|^make(?:\[\d+\])?: \*\*\* \[(?:[^\]]*?:\d+
 _NO_BUILD_FILE = re.compile(r"ninja: error: (loading 'build\.ninja'|build\.ninja:\d+:)")
 _NOISE = re.compile(r"^#{1,3}\s*(mwldeppc\.exe Linker Warning:|FORCEACTIVE symbol|(doesn't )?exist\.\s+Ignored\.|"
                     r"Section '\.note\.split' is unknown)")
+
+
+def _ninja_lines(text: str) -> list[str]:
+    """build.ninja's lines joined the way ninja reads them. ninja_syntax wraps a line past 78 columns at a space,
+    even one inside a quoted path, with "$" at the end and the rest indented on the next line (#320): that line
+    goes on after the next line's leading spaces (spaces only: a tab stays part of the value). A comment never
+    goes on, even one ending in "$": the line after it is a line of its own.
+    A line's pieces are kept apart and joined once, when it ends, and only the newest piece is looked at for the
+    "$" that carries it on: what came before it ends in an even run of "$" (or none) once its own "$" is taken off,
+    so the newest piece alone decides. Joining and searching the whole line again for each piece took a minute for
+    a link line of 32,164 objects, about 20,000 pieces, with the interpreter's lock held all the while."""
+    lines: list[str] = []
+    pieces: list[str] = []  # the line being read, each piece with the "$" that carried it on taken off
+    blank = True  # nothing but spaces in the line so far: a "#" now makes it a comment
+    for line in text.split("\n"):
+        piece = line.lstrip(" ") if pieces else line
+        comment = blank and piece.lstrip(" ").startswith("#")
+        if not comment and piece.endswith("$") and _NINJA_CONTINUED.search(piece):
+            pieces.append(piece[:-1])
+            blank = blank and not pieces[-1].strip(" ")
+        else:
+            pieces.append(piece)
+            lines.append("".join(pieces))
+            pieces, blank = [], True
+    if pieces:  # the file ended on a "$" with no line after it: that "$" stays, as it was
+        lines.append("".join(pieces) + "$")
+    return lines
 
 
 def _said(out: list[str]) -> str:
@@ -896,9 +922,7 @@ class ForkProject:
             text = ninja.read_text(errors="replace", encoding="utf-8")
         except OSError as e:
             return f"build.ninja can't be read: {e}"
-        # (ninja_syntax wraps long lines with "$" and an indented continuation: "command = $\n      C:\...\python",
-        # or "Application $\n    Support/..." inside a quoted path: joined back as ninja reads them, #320)
-        for line in _NINJA_CONTINUATION.sub(r"\1", text).splitlines():
+        for line in _ninja_lines(text):  # wrapped lines joined back first (#320)
             m = _NINJA_PROGRAM.match(line)
             if m is None:
                 continue
@@ -1201,11 +1225,14 @@ class ForkProject:
     def _all_source(self) -> bool:
         """dtk-template's `all_source`: every unit's source object, including units the game's link doesn't use yet
         (the default build only compiles what the link needs, so objdiff would have nothing to measure them by)."""
+        return any(line.startswith("build all_source:") for line in self._ninja_file_lines())
+
+    def _ninja_file_lines(self) -> list[str]:
+        """build.ninja's lines joined the way ninja reads them (_ninja_lines), none when it can't be read."""
         try:
-            with open(self.root / "build.ninja", errors="replace", encoding="utf-8") as f:
-                return any(line.startswith("build all_source:") for line in f)
+            return _ninja_lines((self.root / "build.ninja").read_text(errors="replace", encoding="utf-8"))
         except OSError:
-            return False
+            return []
 
     def build_all(self, log=lambda *_: None, failed: list[str] | None = None) -> tuple[bool, str]:
         """Build every object, going on past sources that don't compile yet (work in progress); `failed`
@@ -1245,14 +1272,10 @@ class ForkProject:
 
     def check_target(self) -> str | None:
         """dtk-template's checksum target (build/<version>/ok: the built DOL and RELs against the game's SHA-1s)."""
-        try:
-            with open(self.root / "build.ninja", errors="replace", encoding="utf-8") as f:
-                for line in f:
-                    m = _CHECK.match(line)
-                    if m:
-                        return m.group(1)
-        except OSError:
-            pass
+        for line in self._ninja_file_lines():
+            m = _CHECK.match(line)
+            if m:
+                return m.group(1)
         return None
 
     def link_states(self) -> dict[str, tuple[str, int, int]]:
