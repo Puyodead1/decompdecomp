@@ -106,6 +106,7 @@ class WindowsPC(Console):
     # the whole program rebuilt from the project: like GameCube's and DS's, the project is the export
     own_features = frozenset({REBUILD_CHECK})
     reimports = True  # Ghidra again, read by the newest rules, matches kept (reimport)
+    partial_rebuild_check = True  # (check_rebuild: a source that no longer compiles keeps the object it had)
     # what a project's config holds, in its manifest's "analysis" (on_start brings one with less up, step by step):
     # 1 (or none: every project made before 2) Ghidra's functions as it found them; 2 no jump table's entries
     # relocated twice (scratch.drop_repeated_relocations), no far call relocated (drop_far_call_relocations) and
@@ -118,7 +119,11 @@ class WindowsPC(Console):
     # block that only says where to go on is joined to its function: x86.resumes), which games of any version have. (Two
     # more rules of #138 read where a function starts and ends, the code before the first function Ghidra found and,
     # from 2015 on, the int3 after a call that never returns: they come from Ghidra's list, so they reach a project made
-    # before them by Reimport.) Its build tools have a version of their own (the manifest's "tools":
+    # before them by Reimport. So do the relocations a program's base relocation table lists,
+    # scratch.PE.base_relocations, in place of the guess from the image's range: they change what the delinked objects
+    # hold, and a matched function keeps the ones its C matches with. Before that, a function agents join or cut, or
+    # one whose last instruction is completed, is read again (scratch.join) and gets them alone, beside its
+    # neighbours' guessed ones.) Its build tools have a version of their own (the manifest's "tools":
     # scratch.tools_version), so each change to them reaches it; 8 the joins again, for the jump tables Ghidra made
     # functions of (scratch.merge_pieces); 9 the functions Ghidra didn't know the stack arguments of named by their `ret
     # N` (scratch.fix_unknown_purges), their rows renamed with them; 10 the int3 Visual C++ 7.0 and 8.0 end a function
@@ -510,7 +515,8 @@ class WindowsPC(Console):
         keeps the object it had, whose functions are checked against the game's code as any)."""
         from . import scratch
 
-        fp.run(["ninja", "prepare"], log=lambda *_: None, timeout=scratch.TOOL_SECONDS)
+        # -k 0: a broken source never stops delink or the other sources from being brought up to date
+        fp.run(["ninja", "-k", "0", "prepare"], log=lambda *_: None, timeout=scratch.TOOL_SECONDS)
         return scratch.check_code(fp.root, version, log=log)
 
     def join_functions(self, fp, first: str, last: str, keep: set[str], log=print) -> str:

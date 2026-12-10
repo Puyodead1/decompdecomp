@@ -61,7 +61,7 @@ class Console:
     def __init_subclass__(cls, **kw) -> None:
         """A console that takes kits lists the compilers it has itself (`fixed_compilers`) and gets those of the
         user's copies besides, so `compilers` is the list for the computer it runs on (every caller then sees a project's
-        MSVC/own-9.0.30729 as a compiler of its console, with no caller knowing about kits)."""
+        MSVC/own-15.0.30729 as a compiler of its console, with no caller knowing about kits)."""
         super().__init_subclass__(**kw)
         if "compilers" in cls.__dict__ and cls.kits:
             cls.fixed_compilers = cls.compilers
@@ -509,6 +509,9 @@ class Console:
         raise RomError(f"{self.name} projects can't be reimported yet: their own build sets their functions")
 
     reimports = False  # reimport is its own (Settings shows Reimport for its projects)
+    # check_rebuild works while a source doesn't compile (PC: such a source keeps the object it had); a check that
+    # links the whole game (DS's `ninja rom`, GameCube's checksum) fails then, whatever a change did (reanalyse)
+    partial_rebuild_check = False
 
     def check_rebuild(self, fp, version: str, log=print) -> dict:
         """Build the project and compare what it makes with the user's copy: {"identical", "detail"}."""

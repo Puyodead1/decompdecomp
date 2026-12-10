@@ -657,12 +657,19 @@ def test_a_project_is_analysed_again_and_says_so(per_file):
 def test_a_file_that_didnt_build_before_a_new_analysis_isnt_blamed_on_it(per_file):
     """An agent's attempt that doesn't compile, left in its file, failed the project's setup: every new analysis was
     taken back as "the game no longer built", a debug build's flags for 1,540 files of a PC game among them. What
-    didn't build before isn't the step's doing; what the step breaks still takes it back, and says which."""
+    didn't build before isn't the step's doing; what the step breaks still takes it back, and says which. A DS game's
+    rebuild check links the whole ROM, so it can't judge a change while a source doesn't compile: the change is taken
+    back for now, not blamed, and `again` says so, for it to be tried once the project builds (a PC game checks file
+    by file and keeps it: test_pc's test_reanalyse_keeps_a_tools_change_when_an_unrelated_source_fails_to_compile)."""
     net, slug, agent, root, state, lerp = per_file
     game = root / "src" / "game.c"
     good = game.read_text()
     game.write_text(good + "\nint broken(void) { return undeclared_name; }\n")  # (the agent's, uncommitted)
-    assert net.forks.reanalyse(slug, lambda fp: "a better analysis", log=lambda *_: None) == "a better analysis"
+    again: list[str] = []
+    assert net.forks.reanalyse(slug, lambda fp: "a better analysis", log=lambda *_: None, again=again) is None
+    said = net.store.one("SELECT detail FROM events WHERE kind='analysis' ORDER BY id DESC LIMIT 1")["detail"]
+    assert "taken back for now" in said and "isn't its doing" in said, said
+    assert again == ["the project doesn't build"]
     game.write_text(good)
 
     def breaks_a_file(fp):
@@ -670,7 +677,7 @@ def test_a_file_that_didnt_build_before_a_new_analysis_isnt_blamed_on_it(per_fil
         return "a better source file"
     assert net.forks.reanalyse(slug, breaks_a_file, paths=("src",), log=lambda *_: None) is None
     said = net.store.one("SELECT detail FROM events WHERE kind='analysis' ORDER BY id DESC LIMIT 1")["detail"]
-    assert "no longer built" in said and "build/src/game.o didn't build" in said
+    assert "no longer built" in said and "src/game.c no longer compiles" in said, said
     assert game.read_text() == good
 
 

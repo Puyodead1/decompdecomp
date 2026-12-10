@@ -166,6 +166,24 @@ UNIT_SECONDS = 600  # a unit's build, at most (a run of several builds them side
 SILENT_SECONDS = UNIT_SECONDS
 GIT_SECONDS = 120
 OUTPUT_SECONDS = 30  # after a step ends, how long its output may go on
+STALE_OFFSET_NS = 1_000_000_000  # backdate build.ninja by 1 s so even 1-s FS clocks see a newer input
+
+
+def mark_ninja_stale(root: Path, *inputs: Path) -> None:
+    """Keep build.ninja strictly older than `inputs` after writing one: on Windows (15.6 ms clock) or Linux (coarse
+    FS ticks), writing file_compilers.json or configure.py right after configure ran can leave both with the same
+    mtime, so ninja's generator check (`input > build.ninja`) skips regenerating (#341)."""
+    ninja = root / "build.ninja"
+    try:
+        ninja_st = ninja.stat()
+    except OSError:
+        return
+    newest = max((p.stat().st_mtime_ns for p in inputs if p.exists()), default=0)
+    if newest and ninja_st.st_mtime_ns >= newest:
+        try:
+            os.utime(ninja, ns=(ninja_st.st_atime_ns, max(0, newest - STALE_OFFSET_NS)))
+        except OSError:  # a read-only or locked build.ninja skips backdating rather than failing the write
+            pass
 
 
 def _descendants(pid: int) -> list[int]:
@@ -331,6 +349,20 @@ def project_macro(name: str) -> bool:
     """Whether a macro may be the project's own rather than the compiler's: those start with "_", have lowercase
     letters (`mips`, `unix`) or are known ones (PREDEFINED)."""
     return not name.startswith("_") and name == name.upper() and name not in PREDEFINED
+
+
+def keep_going(cmd: list[str]) -> list[str]:
+    """A build command told to go on past sources that don't compile: ninja's -k 0, make's -k. Left as it is when it
+    already has one (`-k 0`, `-k0`, `--keep-going`), or isn't ninja or make."""
+    if not cmd:
+        return cmd
+    stem = Path(cmd[0]).stem.lower()
+    has = any(a.startswith("-k") or a.startswith("--keep-going") for a in cmd[1:])
+    if stem.startswith("ninja") and not has:
+        return [cmd[0], "-k", "0", *cmd[1:]]
+    if stem in ("make", "gmake", "mingw32-make") and not has:
+        return [cmd[0], "-k", *cmd[1:]]
+    return cmd
 
 
 def _ninja_where(args: list[str]) -> list[str]:
@@ -725,15 +757,17 @@ class ForkProject:
         raise ForkError("decompdecomp can't tell how to build this project; follow its README, then refresh")
 
     def run(self, cmd: list[str], log=print, timeout: float = 3600, failed: list[str] | None = None,
-            platform: str | None = None) -> tuple[bool, str]:
+            platform: str | None = None, stopped: list[bool] | None = None) -> tuple[bool, str]:
         """Run a build step in the project. Targets the build reports as failed (ninja's FAILED:, make's Error lines)
         are added to `failed`. `platform`: its console, for a project whose manifest isn't written yet (its import's
-        first build: a game built with Visual C++ 2017 then built without wine's settings)."""
-        code, out, hints = self._execute(cmd, log, timeout, failed, platform)
+        first build: a game built with Visual C++ 2017 then built without wine's settings). `stopped` gets True when
+        the step was stopped before its end (out of time or memory): the targets it named are only the ones it got
+        to then."""
+        code, out, hints = self._execute(cmd, log, timeout, failed, platform, stopped)
         return code == 0, _said(out) + ("\n\n" + hints if hints else "")
 
     def _execute(self, cmd: list[str], log, timeout: float, failed: list[str] | None,
-                 platform: str | None = None) -> tuple[int | None, list[str], str]:
+                 platform: str | None = None, stopped: list[bool] | None = None) -> tuple[int | None, list[str], str]:
         """Run a build step: (its exit code, None when it couldn't start or ran out of time; every line it printed,
         or why it didn't run; what buildhelp.explain makes of a failure, or ""). `platform`: as in run. The time
         limit holds while the step still prints, or hangs with its output open, and stops it with everything it
@@ -801,6 +835,8 @@ class ForkProject:
             reader.join(OUTPUT_SECONDS)
             release_job(proc)
             said = [ln for ln in list(out) if not _NOISE.match(ln)][-40:]
+            if stopped is not None:
+                stopped.append(True)
             if silent:
                 return None, [*said, f"stopped: the build printed nothing for {min(SILENT_SECONDS, timeout):.0f} "
                                      "seconds, so a step of it hung and it was stopped with everything it started. "
@@ -820,6 +856,8 @@ class ForkProject:
         if watchdog.exceeded:
             code = 1
             out.append(watchdog.message())
+        if stopped is not None and (watchdog.exceeded or killed_for_memory(code)):
+            stopped.append(True)
         lines = list(out)  # (what was read: a reader still going adds to its own list, not this one)
         if quiet[0]:
             log(f"({quiet[0]} repeated lines and linker warnings not shown)")
@@ -1099,6 +1137,12 @@ class ForkProject:
             want |= {os.path.normpath(os.path.join(*parts[:i], *parts[i + 1:])) for i in range(len(parts) - 1)}
         return {u.name for u in self.units() if u.base is not None and self._target(u.base) in want}
 
+    def loose_targets(self, targets: list[str]) -> list[str]:
+        """Of the targets a build reports as failed, the ones that are no unit's: neither a unit's source object nor
+        a step one is made from (failed_units), such as the object of a source file objdiff.json doesn't list."""
+        objs = {self._target(u.base) for u in self.units() if u.base is not None}
+        return [t for t in dict.fromkeys(targets) if os.path.normpath(t) not in objs and not self.failed_units([t])]
+
     def _build_dir(self) -> str:
         """The folder the build runs in, relative to the root: the project's `-C DIR` (ninja's and make's), else ".".
         Its targets are named from there: `ninja -C sub` builds `final.o` for sub/final.o."""
@@ -1244,8 +1288,7 @@ class ForkProject:
             if (make == "ninja" or Path(make).name.startswith("ninja")) and self._all_source():
                 # -k 0: keep going past work in progress that doesn't compile yet
                 return [_tool(make) or make, *cfg.get("custom_args", []), "-k", "0", "all_source"]
-            keep_going = ["-k"] if Path(make).name in ("make", "gmake", "mingw32-make") else []
-            return [_tool(make) or make, *cfg.get("custom_args", []), *keep_going]
+            return keep_going([_tool(make) or make, *cfg.get("custom_args", [])])
         ok, out = self.run(command(), log=log, failed=failed)
         if not ok and self._rewrite_build_file(out, log):
             if failed is not None:
