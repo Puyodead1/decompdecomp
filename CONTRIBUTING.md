@@ -286,7 +286,7 @@ records the folder, and reads it there. Nothing of it is copied, downloaded or p
    **Several copies.** Setup records any number of copies of a kit (a manifest's `folders`; `Remove` forgets one, the
    files stay), each checked when added, so a user with two XDKs or a Visual C++ 6.0 and a 2008 has both. Nothing
    in a part may assume one copy: `compilers(folder)` reads that copy only, and its `version` name must be unique
-   per copy (`xdk-3911`, `own-9.0.30729`: configure.py `--own` takes any name, and a project stores
+   per copy (`xdk-3911`, `own-15.0.30729`: configure.py `--own` takes any name, and a project stores
    `MSVC/<name>`). `kits.folders(id)` lists the copies, `kits.compilers(ids)` the compilers of all of them.
 3. **Register it** in `_registry` at the end of `kits/__init__.py`. It shows in Setup as a toolchain of kind
    "local" (`toolchains.registry` adds it); it needs no entry in `toolchains.toml`.
@@ -435,7 +435,7 @@ version, as every room was.
 ## Pull requests
 
 - Talk it over first in `#contributors` on the [Discord](https://discord.gg/hhEm3zZagB), or in an issue.
-- Work on a branch named `<type>/<short-name>`, the type one of `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `ci`, `build`, `chore`, `revert` (`fix/ps2-long-symbol-names`). CI fails a pull request from any other branch, and labels it by the prefix.
+- Work on a branch named `<type>/<short-name>`, the type one of `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `ci`, `build`, `chore`, `revert` (`fix/ps2-long-symbol-names`). CI (`.github/workflows/branch-name.yml`) fails a pull request (a draft too) from any other branch, and `labels.yml` labels it by the prefix once it's out of draft.
 - A change to a console or a feature says which of the app's features you ran on it and how (AGENTS.md, "Check
   every feature on the console you touch"); reviewers check the same list.
 - Keep each one to one change, and say in the description what it fixes or adds, and how you tested it.
