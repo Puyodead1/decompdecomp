@@ -227,6 +227,24 @@ def test_a_release_naming_what_it_needs_waits_and_that_one_goes_first(tmp_path):
         "SELECT * FROM functions WHERE name='g'")))
 
 
+def test_what_a_release_needs_isnt_handed_to_a_model_that_gave_it_back_three_times(tmp_path):
+    """On a Wii game four helpers of one model went round two functions 89 times in three days: each released the
+    caller needing its callee, was handed the callee by the release, gave it back, and the next one asked for the
+    caller by name again. The callee waits for another model; the caller still waits for it."""
+    net, pid = _game(tmp_path, [("f", 10, "open"), ("g", 50, "open"), ("h", 5, "open")])
+    for k in range(3):
+        b, _ = net.local_agent(f"claude-sonnet-{k}")
+        with net.store.tx() as db:
+            net._event(db, pid, b.id, "release", "g")
+    a, _ = net.local_agent("claude-sonnet-9")
+    net.claim_row(a, "game", "f")
+    said = net.release_function(a, "f", "calls g with esi; its convention comes from g's definition", "game", needs="g")
+    assert said.startswith("Released f") and "f now waits for g" in said
+    assert "given back 3 times by claude-sonnet agents" in said and _held(net, a) is None
+    other, _ = net.local_agent("opencode-deepseek-v4-1")
+    assert net.claim_row(other, "game", "g")["name"] == "g"  # (another model's to try)
+
+
 def test_two_functions_that_need_each_other_are_worked_on_together_not_both_held_back(tmp_path):
     # one function needs the other's call set-up, the other needs the first one's convention
     net, pid = _game(tmp_path, [("f", 10, "open"), ("g", 50, "open"), ("h", 5, "open")])

@@ -857,7 +857,8 @@ def test_a_function_with_an_argument_in_a_register_no_c_passes_one_in_comes_last
 def test_a_model_that_gave_a_function_back_three_times_isnt_handed_it_again(tmp_path, monkeypatch):
     """A PC game with 114 open functions: four helpers of one model gave most back 10-11 times in two hours, one 9
     times with the same note. After MODEL_GIVE_UPS give-ups by a model it's left to other models, until the compiler or
-    the shared header changes; by name it's still the agent's."""
+    the shared header changes, by name too: on a Wii game two functions needing each other went round four helpers of
+    one model 89 times by name and by `needs`."""
     monkeypatch.setattr(network, "RELEASE_COOLDOWN", 0)
     net = RomNetwork(tmp_path / "app.db", tmp_path)
     with net.store.tx() as db:
@@ -875,8 +876,8 @@ def test_a_model_that_gave_a_function_back_three_times_isnt_handed_it_again(tmp_
     other, _ = net.local_agent("opencode-deepseek-v4-1")
     assert net.claim_row(other, "game", None, "easiest")["name"] == "stuck"
     net.release(other, "stuck", "", "game")
-    assert net.claim_row(sonnets[3], "game", "stuck")["name"] == "stuck"  # by name
-    net.release(sonnets[3], "stuck", "", "game")
+    with pytest.raises(NetworkError, match="given back 3 times by claude-sonnet agents"):
+        net.claim_row(sonnets[3], "game", "stuck")  # (not by name either)
     with net.store.tx() as db:
         net._event(db, pid, None, "compiler", "range check")
     fresh, _ = net.local_agent("claude-sonnet-5")  # (one that didn't just release it itself)

@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS waits(
 CREATE TABLE IF NOT EXISTS twin_misses(
   function_id INTEGER NOT NULL, source_hash TEXT NOT NULL, project_id INTEGER, at REAL, why TEXT,
   PRIMARY KEY(function_id, source_hash));
+-- a data job's file as its tries were counted (app/datajobs.py): the original's object, names aside, and since when
+CREATE TABLE IF NOT EXISTS data_job_origins(
+  project_id INTEGER NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL, since REAL NOT NULL,
+  PRIMARY KEY(project_id, source));
 """
 
 # Columns added after the first release; applied in place to existing databases.

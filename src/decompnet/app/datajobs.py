@@ -17,13 +17,14 @@ helpers keep working while jobs are left. A room's guests found "nothing left" w
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 
 from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
 
 from ..forks import datadiff
-from ..forks.project import config_changed
 from ..network import IN_BUILD, Agent, NetworkError
 
 CLAIM_SECONDS = 30 * 60  # a job is held this long from its claim or its holder's last edit of the file
@@ -32,9 +33,11 @@ CLAIM_SECONDS = 30 * 60  # a job is held this long from its claim or its holder'
 # its size. Counted by size, a GameCube game's six files with 23 to 264 KiB "left" waited, all of it .bss but 2 KiB
 MOST_BYTES = 16 * 1024
 ZEROED = 8
-# Agents (each counted once) a job is handed to, since the project's split config last changed, before it's left as
-# it is. Counted by claim, a GameCube game's files ran out of tries on leases that ran out and on the app's restarts,
-# for good, and its helpers stopped with files unlinked.
+# Agents (each counted once) a job is handed to, since the file's own original object last changed (origin_digest),
+# before it's left as it is. Counted by claim, a GameCube game's files ran out of tries on leases that ran out and on
+# the app's restarts, for good, and its helpers stopped with files unlinked. Counted since the project's split config
+# last changed, a Wii game's three files no data could link were handed out 35 times in three days: its config
+# changes with every split, join and set-aside anywhere in the game, and each time three more agents had them.
 TRIES = 3
 DIFF_ROWS = 40
 LISTED_SECONDS = 10  # a room's members get the host's list of jobs this fresh
@@ -46,8 +49,41 @@ NOT_GIVEN = "Its data couldn't be given to it"
 BLOCKED = {"set_aside": "hold set-aside code (a file with set-aside code doesn't link yet)",
            "no_data": "couldn't be given their data by decompdecomp (the files' page says why)",
            "too_big": f"have more than {MOST_BYTES // 1024} KiB of data left to write (more than a data job holds)",
-           "tries": f"had their data job tried by {TRIES} agents without matching",
+           "tries": f"had their data job tried by {TRIES} agents without matching (their last notes say why)",
            "unbuilt": "have no object to compare (the project's last build didn't make it)"}
+
+
+_DIGESTS: dict[tuple, str] = {}  # (path, mtime_ns, size) -> origin_digest
+
+
+def origin_digest(paths) -> str:
+    """What a data job is about, of the original's objects of a file: each section's name and bytes (relocations
+    aside) and each symbol's place, size and kind, names aside: a name given anywhere in the game renames a symbol
+    the file only uses, and its job is the same. "" when one can't be read."""
+    h = hashlib.sha1()
+    for path in paths:
+        try:
+            st = path.stat()
+            key = (str(path), st.st_mtime_ns, st.st_size)
+            if key not in _DIGESTS:
+                one = hashlib.sha1()
+                with open(path, "rb") as f:
+                    elf = ELFFile(f)
+                    for i, sec in enumerate(elf.iter_sections()):
+                        if sec["sh_type"] in ("SHT_NULL", "SHT_SYMTAB", "SHT_STRTAB", "SHT_REL", "SHT_RELA"):
+                            continue
+                        one.update(f"{i}:{sec.name}:{sec['sh_type']}:{sec['sh_size']}:".encode())
+                        if sec["sh_type"] != "SHT_NOBITS":
+                            one.update(sec.data())
+                    if (symtab := elf.get_section_by_name(".symtab")) is not None:
+                        one.update(repr(sorted((s["st_shndx"] if isinstance(s["st_shndx"], int) else -1,
+                                                s["st_value"], s["st_size"], s["st_info"]["type"])
+                                               for s in symtab.iter_symbols())).encode())
+                _DIGESTS[key] = one.hexdigest()
+            h.update(_DIGESTS[key].encode())
+        except (ELFError, OSError, ValueError):
+            return ""
+    return h.hexdigest()
 
 
 def bytes_left(sections: list[datadiff.Section]) -> int:
@@ -143,7 +179,6 @@ class DataJobs:
             return {}
         states = fp.link_states()
         units = {u.name: u for u in fp.units()}
-        tries = self._tries(proj, fp.root)
         out: dict[str, tuple[str, int, str]] = {}
         for r in rows:
             u = units.get(r["unit"])
@@ -172,15 +207,34 @@ class DataJobs:
                 out[source] = ("link", 0, "")
             elif n > MOST_BYTES:
                 out[source] = ("too_big", n, f"{n:,} bytes of data left to write")
-            elif tries.get(source, 0) >= TRIES:
-                out[source] = ("tries", n, f"{tries[source]} agents had its data job")
+            elif (tried := self._tries(proj, fp, source)) >= TRIES:
+                out[source] = ("tries", n, f"{tried} agents had its data job{self._last_said(proj, source)}")
         return out
 
-    def _tries(self, proj, root) -> dict[str, int]:
-        """How many agents each file's data job was handed to since the split config last changed (TRIES)."""
-        return {r["detail"]: r["n"] for r in self.forks.net.store.all(
-            "SELECT detail, COUNT(DISTINCT agent_id) AS n FROM events WHERE project_id=? AND kind='data_job' "
-            "AND created_at >= ? GROUP BY detail", proj["id"], config_changed(root))}
+    def _tries(self, proj, fp, source: str) -> int:
+        """How many agents this file's data job was handed to since its original's objects last changed (TRIES).
+        A file first seen counts every agent before: what it had was the same job, as far as anyone can tell."""
+        digest = origin_digest([u.target for u in fp.units_for(source) if u.target is not None])
+        store = self.forks.net.store
+        with store.tx() as db:
+            row = db.execute("SELECT digest, since FROM data_job_origins WHERE project_id=? AND source=?",
+                             (proj["id"], source)).fetchone()
+            if row is None or row["digest"] != digest:
+                since = 0.0 if row is None else time.time()
+                db.execute("INSERT OR REPLACE INTO data_job_origins(project_id, source, digest, since) VALUES(?,?,?,?)",
+                           (proj["id"], source, digest, since))
+            else:
+                since = row["since"]
+            return db.execute("SELECT COUNT(DISTINCT agent_id) AS n FROM events WHERE project_id=? AND kind='data_job' "
+                              "AND detail=? AND created_at >= ?", (proj["id"], source, since)).fetchone()["n"]
+
+    def _last_said(self, proj, source: str) -> str:
+        """The last note an agent left releasing this file's job, for the files' page and the helpers' stop: a Wii
+        game's three files said, 35 times over, that each was its neighbour's static initialiser and could only
+        link joined to it, and nobody but the next agent read it."""
+        row = self.forks.net.store.one("SELECT detail FROM events WHERE project_id=? AND kind='data_release' AND "
+                                       "detail LIKE ? ORDER BY id DESC LIMIT 1", proj["id"], f"{source}: %")
+        return f"; the last said: {row['detail'][len(source) + 2:][:300]}" if row else ""
 
     def todo(self, slug: str) -> list[tuple[str, int]]:
         """(source file, bytes of data left) of each file whose functions all match and whose data doesn't, not

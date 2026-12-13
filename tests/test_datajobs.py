@@ -1,7 +1,6 @@
 """A file whose functions all match, handed out for its data (app/datajobs.py): a GameCube game's twelve such files sat
 unlinked, since agents only ever claimed functions."""
 
-import os
 import time
 from types import SimpleNamespace
 
@@ -86,21 +85,30 @@ def test_every_file_not_linked_says_what_it_waits_for(jobs):
     assert sorted(jobs.blocked("game")) == ["no_data", "set_aside", "too_big"]
 
 
-def test_tries_are_agents_since_the_split_config_changed(jobs, tmp_path):
-    """Counted by claim, a GameCube game's files ran out of tries on leases that ran out and on restarts."""
+def test_tries_are_agents_since_the_files_own_original_changed(jobs, tmp_path):
+    """Counted by claim, a GameCube game's files ran out of tries on leases that ran out and on restarts. Counted since
+    the split config changed, a Wii game's three files no data could link were handed out 35 times in three days, the
+    config changing with every split and set-aside anywhere: only the file's own original object starts it again."""
+    from .test_data_layout import STRINGS, _obj
+
+    unit = next(u for u in jobs.forks.get("game")[1].units() if u.source == "src/a.c")
+    unit.target = _obj(tmp_path / "a.o", STRINGS, 64, [("lbl_80401000", 1, 0, 68)])
     for _ in range(datajobs.TRIES + 1):  # (the same agent claiming again after a restart: one try)
         jobs._held.clear()
         jobs.claim(agent(1), "game")
     assert jobs.verdicts("game")["src/a.c"][0] == "job"
-    with jobs.forks.net.store.tx() as db:  # (two more agents had it)
+    with jobs.forks.net.store.tx() as db:  # (two more agents had it, the last saying why it can't link)
         for n in (2, 3):
             jobs.forks.net._event(db, 1, n, "data_job", "src/a.c")
-    assert jobs.verdicts("game")["src/a.c"][0] == "tries"
+        jobs.forks.net._event(db, 1, 3, "data_release", "src/a.c: the static initialiser of src/c.c: join them")
+    state, _, why = jobs.verdicts("game")["src/a.c"]
+    assert state == "tries" and "the last said: the static initialiser of src/c.c: join them" in why
     config = tmp_path / "config"
     config.mkdir()
-    (config / "splits.txt").write_text("a.c:\n")  # (its files cut again: what was tried was about other objects)
-    later = time.time() + 5
-    os.utime(config / "splits.txt", (later, later))
+    (config / "splits.txt").write_text("b.c:\n")  # (another file cut: nothing of this one's job)
+    _obj(tmp_path / "a.o", STRINGS, 64, [("Loading_text", 1, 0, 68)])  # (a name given: the same job)
+    assert jobs.verdicts("game")["src/a.c"][0] == "tries"
+    _obj(tmp_path / "a.o", STRINGS, 64, [("lbl_80401000", 1, 0, 40), ("lbl_80401028", 1, 40, 28)])  # (its own cut)
     assert jobs.verdicts("game")["src/a.c"][0] == "job"
 
 
