@@ -41,7 +41,7 @@ RELEASE_COOLDOWN = 15 * 60
 # handed it again: another model, or the change, may do better. Ordering it last wasn't enough once nothing else was
 # left: on a PC game with 114 open functions four helpers of one model gave most of them back 10-11 times in two hours
 # (one 9 times with the same "test byte vs dword" note, one 8 times as alignment padding waiting for a second model's
-# verdict). Asked for by name, it's still the agent's.
+# verdict). Not by name, nor as another's `needs`, either (Network._model_gave_up).
 MODEL_GIVE_UPS = 3
 # The family of a helper's model, from its name (app/agents.py helper_name: kind-model-n): its agent's, when the
 # agent runs one maker's models (agents.FAMILIES: Claude Code Anthropic's, Codex OpenAI's, Antigravity Google's),
@@ -1255,6 +1255,16 @@ class Network:
                              "'compiler')", (project_id,)).fetchone()["t"] or 0
         return {"pid": project_id, "same": json.dumps(same), "changed": changed, "give_ups": MODEL_GIVE_UPS}
 
+    def _model_gave_up(self, db, fn, agent: Agent) -> int:
+        """How often agents of agent's model gave `fn` back since the shared header or the compiler last changed
+        (_GIVEN_UP's count, for one function). A claim by name, and the claim a release's `needs` makes, ask it too:
+        on a Wii game two functions, each needing the other's help, went round between four helpers of one model
+        by those two ways 89 times in three days, 880 of the project's 2,717 claims going to nine such functions."""
+        args = self._given_up_args(db, fn["project_id"], agent)
+        return db.execute("SELECT COUNT(*) AS n FROM events WHERE project_id=:pid AND kind='release' AND detail=:name "
+                          "AND created_at > :changed AND agent_id IN (SELECT value FROM json_each(:same))",
+                          args | {"name": fn["name"]}).fetchone()["n"]
+
     def given_up(self, agent: Agent, slug: str) -> int:
         """How many open functions agent's model gave back MODEL_GIVE_UPS times and won't be handed again."""
         proj = self._project(slug)
@@ -1405,6 +1415,11 @@ class Network:
                                                             (fn["project_id"],)).fetchone()["slug"]
                 if (why := self.outside_selection(agent, slug, fn)):
                     raise NetworkError(f"{why}: claim another")
+                if (n := self._model_gave_up(db, fn, agent)) >= MODEL_GIVE_UPS:
+                    raise NetworkError(
+                        f"{fn['name']} was given back {n} times by {model_of(agent.name)} agents since the shared "
+                        "header or the compiler last changed, so it isn't handed to this model again: another model, "
+                        "or that change, may do better. claim_function with no function takes the next one")
                 other = db.execute("SELECT agent_id, expires_at FROM claims WHERE function_id=?", (fn["id"],)).fetchone()
                 if other is not None:
                     raise NetworkError(f"{fn['name']} is claimed by {self._agent_name(other['agent_id'])} "
