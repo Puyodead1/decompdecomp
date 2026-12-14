@@ -944,6 +944,23 @@ def test_resuming_prepares_each_project_once_without_the_lock(tmp_path, quiet, m
     assert held == [("game", True)]
 
 
+def test_remove_all_deletes_every_helper_on_the_project_not_at_work(tmp_path, quiet):
+    """Remove all: stopped, paused and failed helpers go; a working one and another project's stay."""
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    resting = [m.start("claude", "game", 1, {"model": f"m{i}"})[0] for i in range(3)]
+    (working_id,) = m.start("claude", "game", 1, {"model": "working"})
+    (elsewhere_id,) = m.start("claude", "other", 1, {"model": "elsewhere"})
+    for sid, state in zip(resting + [working_id, elsewhere_id], ["stopped", "paused", "failed", "working", "stopped"]):
+        m.sessions[sid].state = state
+        m._save(m.sessions[sid])
+
+    assert m.remove_resting("game") == 3
+
+    assert set(m.sessions) == {working_id, elsewhere_id}
+    assert {str(r["id"]) for r in net.store.all("SELECT id FROM helpers")} == {working_id, elsewhere_id}
+
+
 def test_remove_paused_stops_and_deletes_only_paused_helpers_on_the_project(tmp_path, quiet):
     net = _game(tmp_path)
     m = agents.Manager(net, tmp_path, URL)
