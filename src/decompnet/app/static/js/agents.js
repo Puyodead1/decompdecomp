@@ -125,7 +125,10 @@ function renderSessions(sessions) {
   const resting = sessions.filter((s) => !LIVE.includes(s.state)).length;
   $("startAll").hidden = resting === 0;
   $("startAll").textContent = resting ? `Start all (${resting})` : "Start all";
-  $("removePaused").hidden = paused.length === 0;
+  // Remove all: every helper here not at work; Remove paused only while it would leave some others
+  $("removeAll").hidden = resting === 0;
+  $("removeAll").textContent = resting ? `Remove all (${resting})` : "Remove all";
+  $("removePaused").hidden = paused.length === 0 || paused.length === resting;
   $("removePaused").textContent = paused.length ? `Remove paused (${paused.length})` : "Remove paused";
   // decompiling helpers, then polishing ones (task "readable"), each group under its heading when both are at work
   const sorted = [...sessions].sort(sessionOrder);
@@ -268,6 +271,21 @@ $("removePaused").onclick = async () => {
   try {
     const { removed } = await api("/api/agents/stop", { method: "POST", body: { slug: S.slug, remove_paused: true } });
     toast(`Removed ${plural(removed, "paused agent")}.`);
+    poll(false);
+  } catch (e) {
+    toast(esc(e.message), "err");
+  } finally {
+    button.disabled = false;
+  }
+};
+$("removeAll").onclick = async () => {
+  const count = (S.sessions || []).filter((s) => !LIVE.includes(s.state)).length;
+  if (!confirm(`Remove ${plural(count, "agent")} that ${count === 1 ? "isn't" : "aren't"} working? Their matches stay credited to their names; working agents stay.`)) return;
+  const button = $("removeAll");
+  button.disabled = true;
+  try {
+    const { removed } = await api("/api/agents/stop", { method: "POST", body: { slug: S.slug, remove_resting: true } });
+    toast(`Removed ${plural(removed, "agent")}.`);
     poll(false);
   } catch (e) {
     toast(esc(e.message), "err");

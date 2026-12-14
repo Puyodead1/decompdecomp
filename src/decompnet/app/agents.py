@@ -991,11 +991,20 @@ class Manager:
 
     def remove_paused(self, slug: str) -> int:
         """Forget only paused helpers on this project, without removing one restarted meanwhile."""
+        return self._remove_where(slug, lambda s: s.state == "paused")
+
+    def remove_resting(self, slug: str) -> int:
+        """Forget every helper on this project that isn't at work ("Remove all": stopped, paused, failed, finished),
+        one by one before only paused ones could go, so four stopped helpers took four Removes. Working ones stay:
+        stopping is the user's own step."""
+        return self._remove_where(slug, lambda s: s.state not in LIVE)
+
+    def _remove_where(self, slug: str, which) -> int:
         with self._lock:
-            paused = [s.id for s in self.sessions.values() if s.slug == slug and s.state == "paused"]
-            for sid in paused:
+            ids = [s.id for s in self.sessions.values() if s.slug == slug and which(s)]
+            for sid in ids:
                 self.remove(sid)
-        return len(paused)
+        return len(ids)
 
     def costs(self, slug: str) -> list[dict]:
         """What each model's helpers spent on a project and what they matched (helper_sessions): which models to run
